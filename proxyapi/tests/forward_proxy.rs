@@ -20,6 +20,62 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn truncated_upload_is_rejected_before_interception_or_origin_connect() {
+    use proxyapi::InterceptConfig;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = reserve_loopback_addr().await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(10);
+    let intercept = InterceptConfig::new();
+    intercept.set_enabled(true);
+    let config = ProxyConfig {
+        addr: proxy_addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: ca_dir.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept),
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(proxy_addr).await.unwrap();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let authority = origin.local_addr().unwrap();
+    client.write_all(format!("POST http://{authority}/upload HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nprefix").as_bytes()).await.unwrap();
+    // Half-close only the upload: the client remains able to receive the error.
+    client.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::select! {
+        connected = origin.accept() => panic!("incomplete upload reached origin: {connected:?}"),
+        read = tokio::time::timeout(EVENT_TIMEOUT, client.read_to_end(&mut response)) => { read.unwrap().unwrap(); }
+    }
+    assert!(response.starts_with(b"HTTP/1.1 400"), "{response:?}");
+    assert!(response.ends_with(b"Incomplete request body"));
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ProxyEvent::RequestComplete {
+        request, response, ..
+    } = event
+    else {
+        panic!("a broken body must not enter interception: {event:?}");
+    };
+    assert_eq!(request.body().as_ref(), b"prefix");
+    assert!(request.body_metadata().truncated);
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    shutdown_tx.send(()).unwrap();
+    proxy.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn test_forward_proxy_starts_and_shuts_down() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 

@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
+
 ### New features
 
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon).
