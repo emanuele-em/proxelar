@@ -710,26 +710,15 @@ impl CapturingHandler {
                     .clone()
                     .unwrap()
                     .into_proxied_request();
-                let rx = cfg.register(id);
-                if self
-                    .event_tx
-                    .try_send(ProxyEvent::RequestIntercepted {
-                        id,
-                        request: Box::new(snapshot),
-                    })
-                    .is_err()
                 {
-                    cfg.resolve(id, InterceptDecision::Forward);
-                    tracing::warn!("Event channel full, skipping intercept for replay id={id}");
-                } else {
-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
-                        Ok(Ok(InterceptDecision::Forward)) => {}
-                        Ok(Ok(InterceptDecision::Modified {
+                    match cfg.intercept(id, snapshot, &self.event_tx).await {
+                        Ok(InterceptDecision::Forward) => {}
+                        Ok(InterceptDecision::Modified {
                             method: m,
                             uri: u,
                             headers: h,
                             body: b,
-                        })) => {
+                        }) => {
                             if let Ok(m) = m.parse() {
                                 method = m;
                             }
@@ -751,7 +740,7 @@ impl CapturingHandler {
                                     now_millis(),
                                 )));
                         }
-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
+                        Ok(InterceptDecision::Block { status, body }) => {
                             let status_code = http::StatusCode::from_u16(status)
                                 .unwrap_or(http::StatusCode::BAD_GATEWAY);
                             let (parts, _) = Response::<()>::builder()
@@ -1335,30 +1324,18 @@ impl CapturingHandler {
                     request_body.metadata(),
                     now_millis(),
                 );
-                // Register before sending the event so the UI can always resolve.
-                let rx = cfg.register(id);
-                let event = ProxyEvent::RequestIntercepted {
-                    id,
-                    request: Box::new(snapshot.clone()),
-                };
-                // Non-blocking send: if the channel is full, skip interception
-                // and fall through to normal forwarding so the request isn't lost.
-                if self.event_tx.try_send(event).is_err() {
-                    cfg.resolve(id, InterceptDecision::Forward);
-                    tracing::warn!("Event channel full, skipping intercept for id={id}");
-                } else {
-                    self.captured_request = Some(CapturedRequest::buffered(snapshot));
-
-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
-                        Ok(Ok(InterceptDecision::Forward)) => {
+                self.captured_request = Some(CapturedRequest::buffered(snapshot.clone()));
+                {
+                    match cfg.intercept(id, snapshot, &self.event_tx).await {
+                        Ok(InterceptDecision::Forward) => {
                             // Pass through unchanged — fall to the return below.
                         }
-                        Ok(Ok(InterceptDecision::Modified {
+                        Ok(InterceptDecision::Modified {
                             method,
                             uri,
                             headers,
                             body,
-                        })) => {
+                        }) => {
                             if let Ok(m) = method.parse() {
                                 parts.method = m;
                             }
@@ -1387,7 +1364,7 @@ impl CapturingHandler {
                             }
                             request_body.apply_modified_body(&hook_body, body);
                         }
-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
+                        Ok(InterceptDecision::Block { status, body }) => {
                             // Short-circuit: captured_request is already set above.
                             let status_code = http::StatusCode::from_u16(status)
                                 .unwrap_or(http::StatusCode::BAD_GATEWAY);

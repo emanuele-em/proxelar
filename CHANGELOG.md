@@ -11,6 +11,8 @@
 
 ### New features
 
+- `InterceptConfig::with_handler` awaits an async Rust callback inside each request task, allowing embedded policy lookups to forward, edit, or block requests with cancellation tied to the client request.
+
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon).
 
 ### Dependencies
