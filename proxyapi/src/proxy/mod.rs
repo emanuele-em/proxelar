@@ -16,7 +16,7 @@ use std::{error::Error as StdError, future::Future, net::SocketAddr, path::PathB
 
 use http::Uri;
 use proxyapi_models::ProxiedRequest;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -340,7 +340,7 @@ impl Proxy {
         }
 
         let listener = if listener_plan.tcp {
-            Some(TcpListener::bind(self.config.addr).await?)
+            Some(bind_tcp(self.config.addr)?)
         } else {
             None
         };
@@ -520,7 +520,7 @@ impl Proxy {
         handler: H,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        let listener = TcpListener::bind(self.config.addr).await?;
+        let listener = bind_tcp(self.config.addr)?;
         self.serve_with_handler(listener, handler, shutdown).await
     }
 
@@ -725,6 +725,22 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
     }
 }
 
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // Match Tokio's listener binding behavior: on Windows SO_REUSEADDR would
+    // allow another socket to bind an already active listener's address.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    // Clients can reconnect together after a proxy restart. The platform
+    // listener default of 128 drops such bursts before we can accept them.
+    socket.listen(4096)
+}
+
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(listener) => listener.accept().await,
@@ -766,6 +782,46 @@ mod tests {
     use bytes::Bytes;
     use http::{Method, Version};
     use std::io;
+
+    #[tokio::test]
+    async fn bound_tcp_listener_keeps_its_address_exclusive() {
+        for addr in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = bind_tcp(addr.parse().unwrap()).unwrap();
+            let addr = listener.local_addr().unwrap();
+            assert_eq!(bind_tcp(addr).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+            let client = TcpStream::connect(addr).await.unwrap();
+            let (_, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_listener_queues_connection_bursts_before_accepting() {
+        let listener = bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The kernel can clamp the requested backlog. Exercise the capacity
+        // available on this host without changing its network configuration.
+        let capacity = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap()
+            .min(512);
+        let clients = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut clients = Vec::with_capacity(capacity);
+            for _ in 0..capacity {
+                clients.push(TcpStream::connect(addr).await.unwrap());
+            }
+            clients
+        })
+        .await
+        .expect("connection burst must fit before the listener accepts clients");
+        for client in clients {
+            let (_, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+        }
+    }
 
     #[test]
     fn benign_shutdown_error_detection_matches_expected_messages() {
