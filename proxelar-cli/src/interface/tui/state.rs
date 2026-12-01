@@ -715,6 +715,7 @@ mod tests {
                 1250,
             ),
             cancelled: false,
+            body_file: None,
         });
 
         assert_eq!(state.pending_count(), 0);

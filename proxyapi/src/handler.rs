@@ -338,6 +338,7 @@ fn send_request_complete(
     request: ProxiedRequest,
     response: ProxiedResponse,
     cancelled: bool,
+    body_file: Option<Arc<std::fs::File>>,
 ) {
     try_send_event(
         tx,
@@ -346,6 +347,7 @@ fn send_request_complete(
             request: Box::new(request),
             response: Box::new(response),
             cancelled,
+            body_file,
         },
     );
 }
@@ -518,6 +520,7 @@ pub struct CapturingHandler {
     pending_id: Option<u64>,
     intercept: Option<Arc<InterceptConfig>>,
     body_capture_limit: Option<usize>,
+    body_capture_directory: Option<std::path::PathBuf>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     #[cfg(feature = "scripting")]
     script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
@@ -533,6 +536,7 @@ impl Clone for CapturingHandler {
             pending_id: None,
             intercept: self.intercept.clone(),
             body_capture_limit: self.body_capture_limit,
+            body_capture_directory: self.body_capture_directory.clone(),
             route_rules: self.route_rules.clone(),
             #[cfg(feature = "scripting")]
             script_engine: self.script_engine.clone(),
@@ -572,7 +576,7 @@ impl Drop for CapturingHandler {
             },
             now_millis(),
         );
-        send_request_complete(&self.event_tx, id, request, response, true);
+        send_request_complete(&self.event_tx, id, request, response, true, None);
     }
 }
 
@@ -597,6 +601,7 @@ impl CapturingHandler {
             pending_id: None,
             intercept: None,
             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+            body_capture_directory: None,
             route_rules: None,
             #[cfg(feature = "scripting")]
             script_engine: None,
@@ -611,6 +616,30 @@ impl CapturingHandler {
     pub fn with_body_capture_limit(mut self, limit: Option<usize>) -> Self {
         self.body_capture_limit = limit;
         self
+    }
+
+    /// Capture response bodies in anonymous files created in this directory.
+    ///
+    /// Disk capture streams responses with bounded buffers and keeps request
+    /// and Lua editing previews within 64 KiB. The configured body limit bounds
+    /// the complete file. Completion events contain an empty response preview
+    /// and a file handle only when capture finishes within that limit.
+    #[must_use]
+    pub fn with_body_capture_directory(mut self, directory: Option<std::path::PathBuf>) -> Self {
+        self.body_capture_directory = directory;
+        self
+    }
+
+    fn preview_limit(&self) -> Option<usize> {
+        if self.body_capture_directory.is_some() {
+            Some(
+                self.body_capture_limit
+                    .unwrap_or(usize::MAX)
+                    .min(body::CAPTURE_BUFFER_SIZE),
+            )
+        } else {
+            self.body_capture_limit
+        }
     }
 
     /// Attach an intercept controller for interactive request/response editing.
@@ -830,19 +859,44 @@ impl CapturingHandler {
     ) -> Response<ProxyBody> {
         let (parts, body) = res.into_parts();
         if !self.should_buffer_response() {
-            return self.stream_response(parts, body);
+            return self.stream_response(parts, body).await;
         }
 
-        match collect_body(body, self.body_capture_limit, "response").await {
+        match collect_body(body, self.preview_limit(), "response").await {
+            BodyCollection::Complete(collected) if self.body_capture_directory.is_some() => {
+                let hooked = self.apply_response_hook_to_snapshot(parts, collected.data);
+                let preserve_trailers = hooked.body.is_original();
+                let HookedResponse { parts, body } = hooked;
+                let body = if preserve_trailers {
+                    body::collected(CollectedBody {
+                        data: body.into_bytes(),
+                        trailers: collected.trailers,
+                    })
+                } else {
+                    body::full(body.into_bytes())
+                };
+                self.stream_response(parts, body).await
+            }
             BodyCollection::Complete(body) => self.finish_buffered_response(parts, body),
             BodyCollection::Exceeded { captured, body } => {
-                self.finish_limited_response(parts, captured, body)
+                self.finish_limited_response(parts, captured, body).await
             }
-            BodyCollection::Failed { body, .. } => self.stream_response(parts, body),
+            BodyCollection::Failed { body, .. } => self.stream_response(parts, body).await,
         }
     }
 
     pub(crate) async fn record_upstream_response(&mut self, res: Response<ProxyBody>) {
+        if self.body_capture_directory.is_some() {
+            // Replay has no downstream reader, but must use the same bounded
+            // capture path rather than collect the response into memory.
+            let mut body = self.handle_upstream_response(res).await.into_body();
+            while let Some(frame) = body.next().await {
+                if frame.is_err() {
+                    break;
+                }
+            }
+            return;
+        }
         let (parts, body) = res.into_parts();
         match collect_body(body, self.body_capture_limit, "response").await {
             BodyCollection::Complete(body) => self.emit_captured_response(parts, body.data),
@@ -886,7 +940,7 @@ impl CapturingHandler {
         Response::from_parts(parts, body)
     }
 
-    fn finish_limited_response(
+    async fn finish_limited_response(
         &mut self,
         parts: http::response::Parts,
         captured: Bytes,
@@ -894,10 +948,13 @@ impl CapturingHandler {
     ) -> Response<ProxyBody> {
         let hooked = self.apply_response_hook_to_snapshot(parts, captured);
         if hooked.body.is_original() {
-            self.stream_response(hooked.parts, body)
+            self.stream_response(hooked.parts, body).await
         } else {
             let HookedResponse { parts, body } = hooked;
             let body_bytes = body.into_bytes();
+            if self.body_capture_directory.is_some() {
+                return self.stream_response(parts, body::full(body_bytes)).await;
+            }
             self.emit_response_snapshot(&parts, body_bytes.clone());
             Response::from_parts(parts, body::full(body_bytes))
         }
@@ -909,7 +966,7 @@ impl CapturingHandler {
         self.emit_response_snapshot(&parts, body.into_bytes());
     }
 
-    fn stream_response(
+    async fn stream_response(
         &mut self,
         parts: http::response::Parts,
         body: ProxyBody,
@@ -917,10 +974,15 @@ impl CapturingHandler {
         let status = parts.status;
         let version = parts.version;
         let headers = ordered_headers(&parts.headers, &parts.extensions);
+        // File creation can await the blocking pool. Keep request ownership on
+        // the handler until then so cancellation still emits its completion.
+        let response_capture = match &self.body_capture_directory {
+            Some(directory) => BodyCapture::on_disk(self.body_capture_limit, directory).await,
+            None => BodyCapture::new(self.body_capture_limit),
+        };
         let request = self.take_captured_request_state();
         let id = self.pending_id.take().unwrap_or_else(next_id);
         let event_tx = self.event_tx_clone();
-        let response_capture = BodyCapture::new(self.body_capture_limit);
         let response_capture_for_body = response_capture.clone();
 
         let body = body::capture(body, response_capture, move || {
@@ -929,7 +991,9 @@ impl CapturingHandler {
             };
 
             let response_snapshot = response_capture_for_body.snapshot();
-            log_truncated_capture("response", &response_snapshot);
+            if response_snapshot.file.is_none() {
+                log_truncated_capture("response", &response_snapshot);
+            }
             let response = ProxiedResponse::new_with_body_metadata(
                 status,
                 version,
@@ -944,12 +1008,26 @@ impl CapturingHandler {
 
             match request {
                 CapturedRequest::Buffered(request) => {
-                    send_request_complete(&event_tx, id, request, response, false);
+                    send_request_complete(
+                        &event_tx,
+                        id,
+                        request,
+                        response,
+                        response_snapshot.cancelled,
+                        response_snapshot.file,
+                    );
                 }
                 request => {
                     tokio::spawn(async move {
                         let request = request.into_proxied_request_after_capture().await;
-                        send_request_complete(&event_tx, id, request, response, false);
+                        send_request_complete(
+                            &event_tx,
+                            id,
+                            request,
+                            response,
+                            response_snapshot.cancelled,
+                            response_snapshot.file,
+                        );
                     });
                 }
             }
@@ -1080,6 +1158,7 @@ impl CapturingHandler {
                 request: Box::new(request),
                 response: Box::new(proxied_response),
                 cancelled: false,
+                body_file: None,
             };
             self.send_event(event);
         }
@@ -1103,7 +1182,7 @@ impl CapturingHandler {
                 Request::from_parts(parts, body::collected(body))
             }
             RequestBody::Streaming { captured, body } => {
-                let capture = BodyCapture::new(self.body_capture_limit);
+                let capture = BodyCapture::new(self.preview_limit());
                 let done = Arc::new(Notify::new());
                 self.captured_request = Some(CapturedRequest::streaming(
                     &parts,
@@ -1111,7 +1190,7 @@ impl CapturingHandler {
                     Arc::clone(&done),
                     now_millis(),
                 ));
-                debug_assert!(captured.len() <= self.body_capture_limit.unwrap_or(usize::MAX));
+                debug_assert!(captured.len() <= self.preview_limit().unwrap_or(usize::MAX));
                 Request::from_parts(
                     parts,
                     body::capture(body, capture, move || done.notify_one()),
@@ -1142,7 +1221,7 @@ impl CapturingHandler {
                     body,
                 }) => {
                     let (captured, metadata) =
-                        match collect_body(incoming, self.body_capture_limit, "request").await {
+                        match collect_body(incoming, self.preview_limit(), "request").await {
                             BodyCollection::Complete(body) => {
                                 let metadata = BodyMetadata::complete(body.data.len());
                                 (body.data, metadata)
@@ -1183,7 +1262,7 @@ impl CapturingHandler {
             }
         }
         if !self.should_buffer_request() {
-            let capture = BodyCapture::new(self.body_capture_limit);
+            let capture = BodyCapture::new(self.preview_limit());
             let done = Arc::new(Notify::new());
             self.captured_request = Some(CapturedRequest::streaming(
                 &parts,
@@ -1198,9 +1277,7 @@ impl CapturingHandler {
             return CompatRequestOrResponse::Request(req);
         }
 
-        let mut request_body = match collect_body(incoming, self.body_capture_limit, "request")
-            .await
-        {
+        let mut request_body = match collect_body(incoming, self.preview_limit(), "request").await {
             BodyCollection::Complete(body) => RequestBody::Buffered(body),
             BodyCollection::Exceeded { captured, body } => {
                 RequestBody::Streaming { captured, body }
@@ -1948,7 +2025,9 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        let response = handler.stream_response(parts, body::full(Bytes::from_static(b"uvwxyz")));
+        let response = handler
+            .stream_response(parts, body::full(Bytes::from_static(b"uvwxyz")))
+            .await;
 
         assert_eq!(body_bytes(response).await.as_ref(), b"uvwxyz");
         match event_rx.recv().await.unwrap() {
@@ -1978,8 +2057,9 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        let response =
-            handler.stream_response(parts, body::full(Bytes::from_static(b"not consumed")));
+        let response = handler
+            .stream_response(parts, body::full(Bytes::from_static(b"not consumed")))
+            .await;
 
         drop(response);
 
@@ -2012,7 +2092,7 @@ mod tests {
             .unwrap()
             .into_parts();
 
-        let response = handler.stream_response(parts, body::empty());
+        let response = handler.stream_response(parts, body::empty()).await;
 
         assert!(body_bytes(response).await.is_empty());
         match event_rx.recv().await.unwrap() {
@@ -2058,7 +2138,7 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        let response = handler.stream_response(parts, body::empty());
+        let response = handler.stream_response(parts, body::empty()).await;
 
         assert!(body_bytes(response).await.is_empty());
         tokio::task::yield_now().await;
@@ -2658,6 +2738,69 @@ mod tests {
             request.into_body().collect().await.unwrap().data,
             Bytes::from_static(b"original")
         );
+    }
+
+    #[cfg(feature = "scripting")]
+    #[tokio::test]
+    async fn disk_capture_preserves_lua_header_edits_and_explicit_empty_bodies() {
+        use std::io::{Read as _, Write as _};
+
+        let original =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+        assert!(original.len() > body::CAPTURE_BUFFER_SIZE);
+        for length in [11, original.len()] {
+            for clear_body in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let mut script = tempfile::NamedTempFile::new().unwrap();
+                write!(script, "function on_response(req, res)\n res.headers['x-preview-size'] = tostring(#res.body)\n {}\n return res\nend", if clear_body { "res.body = ''" } else { "" }).unwrap();
+                script.flush().unwrap();
+                let engine = Arc::new(crate::scripting::ScriptEngine::new(script.path()).unwrap());
+                let (events, mut receiver) = mpsc::channel(1);
+                let mut handler = CapturingHandler::new(events)
+                    .with_body_capture_directory(Some(directory.path().to_path_buf()))
+                    .with_script_engine(engine);
+                handler.captured_request = Some(CapturedRequest::buffered(proxied_request()));
+                let frames = original[..length]
+                    .chunks(8192)
+                    .map(|chunk| Ok(BodyFrame::Data(Bytes::copy_from_slice(chunk))))
+                    .collect::<Vec<_>>();
+                let response = handler
+                    .handle_upstream_response(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(ProxyBody::from_frames(frames))
+                            .unwrap(),
+                    )
+                    .await;
+                assert_eq!(
+                    response.headers()["x-preview-size"],
+                    length.min(body::CAPTURE_BUFFER_SIZE).to_string()
+                );
+                let expected = if clear_body {
+                    &[][..]
+                } else {
+                    &original[..length]
+                };
+                assert_eq!(body_bytes(response).await.as_ref(), expected);
+                let ProxyEvent::RequestComplete {
+                    response,
+                    body_file,
+                    cancelled,
+                    ..
+                } = receiver.recv().await.unwrap()
+                else {
+                    panic!("expected completion");
+                };
+                assert!(!cancelled);
+                assert!(response.body().is_empty());
+                assert_eq!(response.body_metadata().total_seen, expected.len());
+                assert_eq!(response.body_metadata().truncated, !expected.is_empty());
+                let file = body_file.unwrap();
+                let mut captured = Vec::new();
+                (&*file).read_to_end(&mut captured).unwrap();
+                assert_eq!(captured, expected);
+            }
+        }
     }
 
     #[cfg(feature = "scripting")]

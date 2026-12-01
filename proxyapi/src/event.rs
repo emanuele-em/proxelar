@@ -19,7 +19,16 @@ pub enum ProxyEvent {
         request: Box<ProxiedRequest>,
         /// The captured response.
         response: Box<ProxiedResponse>,
-        /// The request was cancelled before response headers arrived.
+        /// Complete, flushed response capture, rewound to byte zero.
+        ///
+        /// Available only when disk capture is enabled and the entire body fit
+        /// its limit. The response body metadata describes the empty in-memory
+        /// preview; file-aware consumers can read the complete bytes here.
+        /// Clones share the file cursor. The anonymous file is removed when its
+        /// final owner closes it. Serialization retains only the preview.
+        #[serde(skip)]
+        body_file: Option<std::sync::Arc<std::fs::File>>,
+        /// The request or response body was cancelled by its consumer.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },
