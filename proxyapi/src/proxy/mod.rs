@@ -190,6 +190,7 @@ impl Listener {
         match self {
             Self::Tcp(listener) => {
                 let (stream, address) = listener.accept().await?;
+                configure_client_stream(&stream)?;
                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
             }
             #[cfg(unix)]
@@ -725,9 +726,19 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
     }
 }
 
+fn configure_client_stream(stream: &TcpStream) -> std::io::Result<()> {
+    // Headers and body chunks can arrive in separate writes. A ready small
+    // chunk should not wait for acknowledgment of the preceding header write.
+    stream.set_nodelay(true)
+}
+
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
-        Some(listener) => listener.accept().await,
+        Some(listener) => {
+            let (stream, address) = listener.accept().await?;
+            configure_client_stream(&stream)?;
+            Ok((stream, address))
+        }
         None => std::future::pending().await,
     }
 }
@@ -766,6 +777,26 @@ mod tests {
     use bytes::Bytes;
     use http::{Method, Version};
     use std::io;
+
+    #[tokio::test]
+    async fn accepted_tcp_sockets_disable_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
+        assert!(accepted.nodelay().unwrap());
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = Listener::Tcp(listener).accept().await.unwrap();
+        match accepted {
+            ClientStream::Tcp(stream) => assert!(stream.nodelay().unwrap()),
+            #[cfg(unix)]
+            ClientStream::Unix(_) => panic!("expected TCP socket"),
+        }
+    }
 
     #[test]
     fn benign_shutdown_error_detection_matches_expected_messages() {
