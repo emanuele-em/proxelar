@@ -20,6 +20,85 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn request_capture_limit_is_independent_of_response_capture() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
+    for intercepted in [false, true] {
+        for (shared_limit, request_limit, request_bytes, response_bytes) in [
+            (32, Some(Some(4)), 4, 16),
+            (4, Some(None), 6, 4),
+            (4, None, 4, 4),
+            (32, Some(Some(0)), 0, 16),
+        ] {
+            let addr = reserve_loopback_addr().await;
+            let ca_dir = tempfile::tempdir().unwrap();
+            let (event_tx, mut event_rx) = mpsc::channel(100);
+            let intercept = proxyapi::InterceptConfig::new();
+            intercept.set_enabled(intercepted);
+            let config = ProxyConfig {
+                addr,
+                mode: ProxyMode::Forward,
+                event_tx,
+                ca_dir: ca_dir.path().to_path_buf(),
+                upstream_tls: UpstreamTlsConfig::Default,
+                intercept: Some(intercept.clone()),
+                body_capture_limit: Some(shared_limit),
+                #[cfg(feature = "scripting")]
+                script_path: None,
+                replay_rx: None,
+            };
+            let mut proxy = Proxy::new(config);
+            if let Some(limit) = request_limit {
+                proxy = proxy.with_request_body_capture_limit(limit);
+            }
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(proxy.start(async {
+                shutdown_rx.await.ok();
+            }));
+            wait_for_tcp(addr).await.unwrap();
+            let client = tokio::spawn(send_raw_request(addr, format!(
+                "POST http://{upstream_addr}/capture HTTP/1.1\r\nHost: {upstream_addr}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef"
+            )));
+            if intercepted {
+                let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let ProxyEvent::RequestIntercepted { id, request } = event else {
+                    panic!("expected intercepted request, got {event:?}");
+                };
+                assert_eq!(request.body().as_ref(), &b"abcdef"[..request_bytes]);
+                assert!(intercept.resolve(id, proxyapi::InterceptDecision::Forward));
+            }
+            let response = tokio::time::timeout(EVENT_TIMEOUT, client)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            assert!(response.ends_with("forward response"), "{response}");
+            let ProxyEvent::RequestComplete {
+                request, response, ..
+            } = recv_request_complete(&mut event_rx).await
+            else {
+                unreachable!();
+            };
+            assert_eq!(request.body().as_ref(), &b"abcdef"[..request_bytes]);
+            assert_eq!(request.body_metadata().total_seen, 6);
+            assert_eq!(request.body_metadata().truncated, request_bytes < 6);
+            assert_eq!(
+                response.body().as_ref(),
+                &b"forward response"[..response_bytes]
+            );
+            assert_eq!(response.body_metadata().total_seen, 16);
+            assert_eq!(response.body_metadata().truncated, response_bytes < 16);
+            shutdown_tx.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+    upstream_shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn test_forward_proxy_starts_and_shuts_down() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 

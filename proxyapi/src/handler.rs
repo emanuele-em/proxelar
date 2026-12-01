@@ -515,6 +515,8 @@ pub struct CapturingHandler {
     pending_id: Option<u64>,
     intercept: Option<Arc<InterceptConfig>>,
     body_capture_limit: Option<usize>,
+    // An explicit unlimited request override must differ from inheriting the shared limit.
+    request_body_capture_limit: Option<Option<usize>>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     #[cfg(feature = "scripting")]
     script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
@@ -541,6 +543,7 @@ impl CapturingHandler {
             pending_id: None,
             intercept: None,
             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+            request_body_capture_limit: None,
             route_rules: None,
             #[cfg(feature = "scripting")]
             script_engine: None,
@@ -555,6 +558,22 @@ impl CapturingHandler {
     pub fn with_body_capture_limit(mut self, limit: Option<usize>) -> Self {
         self.body_capture_limit = limit;
         self
+    }
+
+    /// Override the maximum request body bytes buffered for capture and editing.
+    ///
+    /// `None` permits unlimited request capture. If this method is never called,
+    /// requests use the limit set by [`Self::with_body_capture_limit`]. Response
+    /// capture continues to use that shared limit regardless of builder order.
+    #[must_use]
+    pub fn with_request_body_capture_limit(mut self, limit: Option<usize>) -> Self {
+        self.request_body_capture_limit = Some(limit);
+        self
+    }
+
+    fn request_body_limit(&self) -> Option<usize> {
+        self.request_body_capture_limit
+            .unwrap_or(self.body_capture_limit)
     }
 
     /// Attach an intercept controller for interactive request/response editing.
@@ -1046,7 +1065,7 @@ impl CapturingHandler {
                 Request::from_parts(parts, body::collected(body))
             }
             RequestBody::Streaming { captured, body } => {
-                let capture = BodyCapture::new(self.body_capture_limit);
+                let capture = BodyCapture::new(self.request_body_limit());
                 let done = Arc::new(Notify::new());
                 self.captured_request = Some(CapturedRequest::streaming(
                     &parts,
@@ -1054,7 +1073,7 @@ impl CapturingHandler {
                     Arc::clone(&done),
                     now_millis(),
                 ));
-                debug_assert!(captured.len() <= self.body_capture_limit.unwrap_or(usize::MAX));
+                debug_assert!(captured.len() <= self.request_body_limit().unwrap_or(usize::MAX));
                 Request::from_parts(
                     parts,
                     body::capture(body, capture, move || done.notify_one()),
@@ -1085,7 +1104,7 @@ impl CapturingHandler {
                     body,
                 }) => {
                     let (captured, metadata) =
-                        match collect_body(incoming, self.body_capture_limit, "request").await {
+                        match collect_body(incoming, self.request_body_limit(), "request").await {
                             BodyCollection::Complete(body) => {
                                 let metadata = BodyMetadata::complete(body.data.len());
                                 (body.data, metadata)
@@ -1126,7 +1145,7 @@ impl CapturingHandler {
             }
         }
         if !self.should_buffer_request() {
-            let capture = BodyCapture::new(self.body_capture_limit);
+            let capture = BodyCapture::new(self.request_body_limit());
             let done = Arc::new(Notify::new());
             self.captured_request = Some(CapturedRequest::streaming(
                 &parts,
@@ -1141,7 +1160,7 @@ impl CapturingHandler {
             return CompatRequestOrResponse::Request(req);
         }
 
-        let mut request_body = match collect_body(incoming, self.body_capture_limit, "request")
+        let mut request_body = match collect_body(incoming, self.request_body_limit(), "request")
             .await
         {
             BodyCollection::Complete(body) => RequestBody::Buffered(body),

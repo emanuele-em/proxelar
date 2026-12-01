@@ -213,6 +213,8 @@ enum ClientStream {
 /// The proxy server.
 pub struct Proxy {
     config: ProxyConfig,
+    // An explicit unlimited request override must differ from inheriting the shared limit.
+    request_body_capture_limit: Option<Option<usize>>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     upstream_proxy: Option<UpstreamProxyConfig>,
 }
@@ -222,9 +224,22 @@ impl Proxy {
     pub const fn new(config: ProxyConfig) -> Self {
         Self {
             config,
+            request_body_capture_limit: None,
             route_rules: None,
             upstream_proxy: None,
         }
+    }
+
+    /// Override the maximum request body bytes buffered for capture and editing.
+    ///
+    /// `None` permits unlimited request capture. When unset, requests inherit
+    /// [`ProxyConfig::body_capture_limit`], which still controls responses.
+    /// This applies to the built-in [`CapturingHandler`]; custom handlers supplied
+    /// to [`Self::start_with_handler`] or [`Self::serve_with_handler`] own capture.
+    #[must_use]
+    pub fn with_request_body_capture_limit(mut self, limit: Option<usize>) -> Self {
+        self.request_body_capture_limit = Some(limit);
+        self
     }
 
     /// Attach declarative map-local, map-remote, redirect, mock, and header rules.
@@ -297,7 +312,11 @@ impl Proxy {
 
         if let ProxyMode::WireGuard { config } = &self.config.mode {
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                .with_body_capture_limit(self.config.body_capture_limit);
+                .with_body_capture_limit(self.config.body_capture_limit)
+                .with_request_body_capture_limit(
+                    self.request_body_capture_limit
+                        .unwrap_or(self.config.body_capture_limit),
+                );
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -359,7 +378,11 @@ impl Proxy {
                 unreachable!("HTTP/3 listener is reverse-only")
             };
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                .with_body_capture_limit(self.config.body_capture_limit);
+                .with_body_capture_limit(self.config.body_capture_limit)
+                .with_request_body_capture_limit(
+                    self.request_body_capture_limit
+                        .unwrap_or(self.config.body_capture_limit),
+                );
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -404,7 +427,10 @@ impl Proxy {
                     };
                     let context = HttpContext::new(ClientInfo::Ip(remote_addr));
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                        .with_body_capture_limit(self.config.body_capture_limit);
+                        .with_body_capture_limit(self.config.body_capture_limit)
+                .with_request_body_capture_limit(
+                    self.request_body_capture_limit.unwrap_or(self.config.body_capture_limit),
+                );
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
@@ -472,7 +498,10 @@ impl Proxy {
                 }
                 Some(req) = recv_replay(&mut replay_rx) => {
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                        .with_body_capture_limit(self.config.body_capture_limit);
+                        .with_body_capture_limit(self.config.body_capture_limit)
+                .with_request_body_capture_limit(
+                    self.request_body_capture_limit.unwrap_or(self.config.body_capture_limit),
+                );
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
