@@ -13,6 +13,8 @@
 
 ### Dependencies
 
+- Updated etherparse to 0.16.1 to fix out-of-bounds reads when iterating malformed IPv6 extension headers (RUSTSEC-2026-0596).
+
 - Fixed a stack overflow advisory in `url` (RUSTSEC-2026-0592): it is now at least 2.5.9. heapless is updated to 0.9.4 for RUSTSEC-2026-0578.
 
 ### Updating from 0.7
