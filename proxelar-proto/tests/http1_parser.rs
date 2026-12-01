@@ -236,6 +236,40 @@ fn validates_response_framing_without_requiring_host() {
     }
 }
 
+#[test]
+fn response_connection_can_nominate_transfer_encoding_without_losing_framing() {
+    // NPR's podcast feed uses this hop-by-hop nomination. The response parser
+    // must retain Transfer-Encoding until the body decoder selects chunking.
+    let parsed = response(
+        b"HTTP/1.1 200 OK\r\nConnection: keep-alive, Transfer-Encoding\r\nTransfer-Encoding: chunked\r\nContent-Type: application/rss+xml\r\n\r\n",
+    );
+    assert!(parsed.semantics.transfer_encoded);
+    assert!(parsed.semantics.chunked);
+    assert_eq!(parsed.semantics.content_length, None);
+    assert_eq!(
+        parsed.head.headers.get("transfer-encoding"),
+        Some(b"chunked".as_slice())
+    );
+
+    // Response compatibility must not change request routing/framing checks or
+    // permit CL+TE ambiguity in either direction.
+    let request = b"POST / HTTP/1.1\r\nHost: feeds.npr.org\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert_eq!(
+        HeadParser::default()
+            .parse_request(request)
+            .unwrap_err()
+            .kind(),
+        Http1ErrorKind::InvalidConnection
+    );
+    for (wire, expected) in [
+        (b"HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n".as_slice(), Http1ErrorKind::AmbiguousFraming),
+        (b"HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 3\r\n\r\n".as_slice(), Http1ErrorKind::InvalidConnection),
+        (b"HTTP/1.1 200 OK\r\nConnection: Transfer-Encoding\r\nTransfer-Encoding: chunked, gzip\r\n\r\n".as_slice(), Http1ErrorKind::InvalidTransferEncoding),
+    ] {
+        assert_eq!(HeadParser::default().parse_response(wire).unwrap_err().kind(), expected);
+    }
+}
+
 proptest! {
     #[test]
     fn arbitrary_prefixes_never_panic_or_overconsume(input in proptest::collection::vec(any::<u8>(), 0..2048)) {
