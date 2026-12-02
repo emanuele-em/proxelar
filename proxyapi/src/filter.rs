@@ -102,6 +102,15 @@ impl FlowFilter {
         Ok(Self { expression })
     }
 
+    /// Parse an HTTP filter using only fields available from a request and
+    /// response's headers and length. Reject unavailable fields up front so a
+    /// missing body cannot silently reverse the meaning of a negated filter.
+    pub fn parse_http_metadata(input: &str) -> Result<Self, FilterParseError> {
+        let filter = Self::parse(input)?;
+        filter.expression.validate_http_metadata()?;
+        Ok(filter)
+    }
+
     pub fn matches(
         &self,
         request: &ProxiedRequest,
@@ -136,6 +145,35 @@ impl FlowFilter {
 }
 
 impl Expression {
+    fn validate_http_metadata(&self) -> Result<(), FilterParseError> {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.validate_http_metadata()?;
+                right.validate_http_metadata()
+            }
+            Self::Not(inner) => inner.validate_http_metadata(),
+            Self::MatchAll => Ok(()),
+            Self::Term(Term {
+                field:
+                    Field::Method
+                    | Field::Host
+                    | Field::Path
+                    | Field::Url
+                    | Field::Status
+                    | Field::ContentType
+                    | Field::Size
+                    | Field::Header
+                    | Field::RequestHeader
+                    | Field::ResponseHeader,
+                ..
+            }) => Ok(()),
+            Self::Term(term) => Err(FilterParseError::new(format!(
+                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, status, type, size, header, request_header, or response_header",
+                term.field
+            ))),
+        }
+    }
+
     fn matches(
         &self,
         request: &ProxiedRequest,
@@ -742,6 +780,40 @@ mod tests {
                 "filter should match: {filter}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_filters_reject_unavailable_fields_inside_boolean_expressions() {
+        let (request, response) = exchange();
+        for expression in [
+            "",
+            "method:POST & !(status:4xx | status:5xx)",
+            "host:example.test & path:/items & url:q=one",
+            "header:x-trace & request-header:alpha & response-header:json",
+            "type:json & size:15b",
+        ] {
+            assert!(FlowFilter::parse_http_metadata(expression)
+                .unwrap()
+                .matches(&request, Some(&response), false));
+        }
+        for expression in [
+            "body:result",
+            "!body:result",
+            "method:POST | !response-body:result",
+            "!(request-body:request & status:200)",
+            "time:1000",
+            "duration:1s",
+            "proto:https",
+            "unknown:value",
+            "payload",
+        ] {
+            assert!(FlowFilter::parse(expression).is_ok(), "{expression}");
+            assert!(
+                FlowFilter::parse_http_metadata(expression).is_err(),
+                "{expression}"
+            );
+        }
+        assert!(FlowFilter::parse_http_metadata("status:200 &").is_err());
     }
 
     #[test]

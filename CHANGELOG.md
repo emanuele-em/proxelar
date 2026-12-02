@@ -9,6 +9,8 @@
 
 ### New features
 
+- `FlowFilter::parse_http_metadata` validates filters for applications retaining HTTP methods, URLs, statuses, headers, and body lengths, rejecting expressions that require bodies or live timing data.
+
 - HTTP flow filters accept status classes such as `status:2xx` and `status:4xx | status:5xx` alongside existing status terms.
 
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon).
