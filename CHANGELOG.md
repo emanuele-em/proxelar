@@ -13,7 +13,7 @@
 
 ### Bug fixes
 
-- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged.
+- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged. ([#226](https://github.com/emanuele-em/proxelar/pull/226) by @pirate)
 
 ### Dependencies
 
