@@ -729,7 +729,13 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
 fn configure_client_stream(stream: &TcpStream) -> std::io::Result<()> {
     // Headers and body chunks can arrive in separate writes. A ready small
     // chunk should not wait for acknowledgment of the preceding header write.
-    stream.set_nodelay(true)
+    stream.set_nodelay(true)?;
+    // Backpressure should reach the body stream before slow readers accumulate
+    // megabytes of unsent data per connection. Unlike shrinking SO_SNDBUF, this
+    // leaves the window for data already in flight under TCP's autotuning.
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(stream).set_tcp_notsent_lowat(512 * 1024)?;
+    Ok(())
 }
 
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -786,13 +792,27 @@ mod tests {
             .unwrap();
         let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
         assert!(accepted.nodelay().unwrap());
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            socket2::SockRef::from(&accepted)
+                .tcp_notsent_lowat()
+                .unwrap(),
+            512 * 1024
+        );
 
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (accepted, _) = Listener::Tcp(listener).accept().await.unwrap();
         match accepted {
-            ClientStream::Tcp(stream) => assert!(stream.nodelay().unwrap()),
+            ClientStream::Tcp(stream) => {
+                assert!(stream.nodelay().unwrap());
+                #[cfg(target_os = "linux")]
+                assert_eq!(
+                    socket2::SockRef::from(&stream).tcp_notsent_lowat().unwrap(),
+                    512 * 1024
+                );
+            }
             #[cfg(unix)]
             ClientStream::Unix(_) => panic!("expected TCP socket"),
         }

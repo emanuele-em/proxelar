@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Apply TCP backpressure to slow readers before unsent response data grows beyond 512 KiB per Linux client socket.
+
 - Disable Nagle buffering on client and upstream TCP sockets to avoid delaying separate HTTP header/body writes and tunnel handshakes.
 
 ### New features

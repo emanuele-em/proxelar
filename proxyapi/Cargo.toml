@@ -61,6 +61,9 @@ proxelar-proto = { version = "0.7.0", path = "../proxelar-proto" }
 quiche = { version = "0.30.0", optional = true }
 boring = { version = "5.2", optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 tokio = { version = "1.52", features = ["full", "test-util"] }
 hyper = { version = "1.10", features = ["http1", "http2", "server", "client"] }
