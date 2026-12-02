@@ -830,6 +830,154 @@ async fn forward_proxy_h2_extended_connect_websocket_emits_matching_events() {
     assert!(handle.await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn http1_pool_waiters_use_the_first_connection_that_becomes_available() {
+    use proxelar_proto::http1::{BoxIo, ConnectionConfig, Http1Connector, Http1Pool, PoolKey};
+    use proxelar_proto::{
+        BodyFrame, BoxFuture, ProtocolError, ProxyBody, ProxyRequest, RequestHead,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct TcpConnector(Arc<AtomicUsize>);
+    impl Http1Connector for TcpConnector {
+        fn connect(&self, key: PoolKey) -> BoxFuture<'static, Result<BoxIo, ProtocolError>> {
+            let count = Arc::clone(&self.0);
+            Box::pin(async move {
+                let stream = TcpStream::connect(&key.destination)
+                    .await
+                    .map_err(|error| {
+                        ProtocolError::new(proxelar_proto::ErrorKind::Io, error.to_string())
+                    })?;
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(stream) as BoxIo)
+            })
+        }
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // The running test executable is a real large file on every platform.
+    // Serve it through map_local so this exercises actual TCP backpressure,
+    // file streaming and connection reuse without a scripted origin handler.
+    let fixture = std::env::current_exe().unwrap();
+    let length = std::fs::metadata(&fixture).unwrap().len();
+    assert!(length > 1024 * 1024);
+    let mut rules = proxyapi::RouteRules::default();
+    rules
+        .map_local(
+            "http://news.ycombinator.com/small/",
+            env!("CARGO_MANIFEST_DIR"),
+        )
+        .unwrap();
+    rules
+        .map_local("http://news.ycombinator.com/", fixture.parent().unwrap())
+        .unwrap();
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (events, _receiver) = mpsc::channel(64);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx: events,
+        ca_dir: directory.path().join("ca"),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: None,
+        body_capture_limit: Some(64 * 1024),
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(
+        Proxy::new(config)
+            .with_route_rules(Arc::new(rules))
+            .start(async {
+                shutdown_rx.await.ok();
+            }),
+    );
+    wait_for_tcp(addr).await.unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let pool = Http1Pool::new(
+        TcpConnector(Arc::clone(&connections)),
+        ConnectionConfig::default(),
+    );
+    let key = PoolKey {
+        destination: addr.to_string(),
+        tls: false,
+        outbound_route: None,
+    };
+    let uri: http::Uri = format!(
+        "http://news.ycombinator.com/{}",
+        fixture.file_name().unwrap().to_str().unwrap()
+    )
+    .parse()
+    .unwrap();
+    let request = |uri: http::Uri| {
+        let mut headers = proxyapi_models::HeaderBlock::new();
+        headers.add("Host", "news.ycombinator.com").unwrap();
+        ProxyRequest::new(
+            RequestHead::new(http::Method::GET, uri, http::Version::HTTP_11, headers),
+            ProxyBody::empty(),
+        )
+    };
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        let response = pool.send(key.clone(), request(uri.clone())).await.unwrap();
+        assert_eq!(response.head.status, http::StatusCode::OK);
+        held.push(response.body);
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 5);
+
+    let small_uri: http::Uri = "http://news.ycombinator.com/small/Cargo.toml"
+        .parse()
+        .unwrap();
+    let small_bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    let mut first = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    let mut cancelled = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
+    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+    let mut second = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    drop(cancelled);
+
+    // Free connection two while the first stays blocked on its unread body.
+    // A waiter pinned to connection one cannot use this newly available slot.
+    let mut body = held.remove(1);
+    let mut expected = tokio::fs::File::open(&fixture).await.unwrap();
+    let mut total = 0;
+    while let Some(frame) = body.next().await {
+        let BodyFrame::Data(data) = frame.unwrap() else {
+            panic!("unexpected trailer")
+        };
+        let mut bytes = vec![0; data.len()];
+        expected.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(data.as_ref(), bytes.as_slice());
+        total += data.len() as u64;
+    }
+    assert_eq!(total, length);
+    for waiting in [first, second] {
+        let response = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .expect("queued request stayed behind a busy connection")
+            .unwrap();
+        assert_eq!(response.head.status, http::StatusCode::OK);
+        assert_eq!(
+            response.head.headers.get("content-length"),
+            Some(small_bytes.len().to_string().as_bytes())
+        );
+        assert_eq!(
+            response.body.collect().await.unwrap().data.as_ref(),
+            small_bytes.as_slice()
+        );
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 5);
+    drop(held);
+    let _ = shutdown_tx.send(());
+    task.await.unwrap().unwrap();
+}
+
 async fn start_forward_proxy() -> (
     SocketAddr,
     tokio::sync::oneshot::Sender<()>,
