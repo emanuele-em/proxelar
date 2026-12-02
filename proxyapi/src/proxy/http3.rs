@@ -219,12 +219,16 @@ pub(super) fn server_config(
     let material = ca
         .gen_h3_certificate(&authority)
         .map_err(|e| protocol(ErrorKind::Io, e))?;
-    let certificate = boring::x509::X509::from_pem(&material.certificate_pem)
-        .map_err(|e| protocol(ErrorKind::Io, e))?;
+    let (certificate, chain) =
+        certificate_chain(&material.certificate_pem).map_err(|e| protocol(ErrorKind::Io, e))?;
     let key = boring::pkey::PKey::private_key_from_pem(&material.private_key_pem)
         .map_err(|e| protocol(ErrorKind::Io, e))?;
     tls.set_certificate(&certificate)
         .map_err(|e| protocol(ErrorKind::Io, e))?;
+    for certificate in chain {
+        tls.add_extra_chain_cert(certificate)
+            .map_err(|e| protocol(ErrorKind::Io, e))?;
+    }
     tls.set_private_key(&key)
         .map_err(|e| protocol(ErrorKind::Io, e))?;
     if dynamic {
@@ -237,8 +241,10 @@ pub(super) fn server_config(
                 tracing::debug!("HTTP/3 certificate generation failed for {authority}: {error}");
                 SelectCertError::ERROR
             })?;
-            let certificate = boring::x509::X509::from_pem(&material.certificate_pem)
-                .map_err(|_| SelectCertError::ERROR)?;
+            // Only the leaf changes per host. The connection keeps the CA chain
+            // it inherited from the context, so adding it here would send it twice.
+            let (certificate, _) =
+                certificate_chain(&material.certificate_pem).map_err(|_| SelectCertError::ERROR)?;
             let key = boring::pkey::PKey::private_key_from_pem(&material.private_key_pem)
                 .map_err(|_| SelectCertError::ERROR)?;
             hello
@@ -252,6 +258,18 @@ pub(super) fn server_config(
         });
     }
     driver::transport_config(tls)
+}
+
+/// Split a PEM bundle into its leaf and the certificates sent after it.
+/// `X509::from_pem` reads only the first certificate, which would drop the CA.
+fn certificate_chain(
+    pem: &[u8],
+) -> Result<(boring::x509::X509, Vec<boring::x509::X509>), boring::error::ErrorStack> {
+    let mut certificates = boring::x509::X509::stack_from_pem(pem)?.into_iter();
+    let leaf = certificates
+        .next()
+        .ok_or_else(boring::error::ErrorStack::get)?;
+    Ok((leaf, certificates.collect()))
 }
 
 fn verify_boring_peer_with_rustls(
