@@ -96,6 +96,75 @@ async fn disk_capture_emits_complete_file_and_saves_an_honest_session_preview() 
     assert_eq!(content["size"], 16);
     assert_eq!(content["text"], "");
     assert!(content["comment"].as_str().unwrap().contains("truncated"));
+    for h2 in [false, true] {
+        for (method, path, status) in [
+            ("HEAD", "/disk", http::StatusCode::OK),
+            ("GET", "/no-content", http::StatusCode::NO_CONTENT),
+        ] {
+            let url = format!("http://{upstream_addr}{path}");
+            if h2 {
+                let mut client = connect_h2(addr).await;
+                let response = client
+                    .send_request(
+                        Request::builder()
+                            .method(method)
+                            .uri(&url)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty());
+            } else {
+                let response = send_raw_request(
+                    addr,
+                    format!(
+                    "{method} {url} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+                ),
+                )
+                .await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {}", status.as_u16())),
+                    "{response}"
+                );
+                assert!(response.split_once("\r\n\r\n").unwrap().1.is_empty());
+            }
+            let ProxyEvent::RequestComplete {
+                request,
+                response,
+                body_file,
+                cancelled,
+                ..
+            } = recv_request_complete(&mut event_rx).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(response.status(), status);
+            assert!(!cancelled, "{method} {status} HTTP/2={h2}");
+            assert!(
+                !response.body_metadata().truncated,
+                "{method} {status} HTTP/2={h2}"
+            );
+            assert_eq!(response.body_metadata().total_seen, 0);
+            assert!(response.body().is_empty());
+            assert_eq!(
+                body_file
+                    .expect("complete bodyless capture")
+                    .metadata()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+    }
     shutdown_tx.send(()).unwrap();
     upstream_shutdown.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -1230,6 +1299,12 @@ async fn websocket_upstream_response(
 }
 
 async fn upstream_response(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    if req.uri().path() == "/no-content" {
+        return Ok(Response::builder()
+            .status(http::StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .unwrap());
+    }
     let path_query = req
         .uri()
         .path_and_query()

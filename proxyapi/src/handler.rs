@@ -984,6 +984,18 @@ impl CapturingHandler {
         let id = self.pending_id.take().unwrap_or_else(next_id);
         let event_tx = self.event_tx_clone();
         let response_capture_for_body = response_capture.clone();
+        let method = match &request {
+            Some(CapturedRequest::Buffered(request)) => request.method(),
+            Some(CapturedRequest::Streaming { method, .. }) => method,
+            None => &http::Method::GET,
+        };
+        // Serializers can finish HEAD and bodyless statuses without polling
+        // their body. Carry the same framing into capture's completion check.
+        let body = if proxelar_proto::response_body_is_forbidden(method, status) {
+            body.with_exact_length(0).with_trailer_hint(false)
+        } else {
+            body
+        };
 
         let body = body::capture(body, response_capture, move || {
             let Some(request) = request else {

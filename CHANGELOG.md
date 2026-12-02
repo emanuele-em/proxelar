@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Complete HEAD and bodyless response captures when the HTTP serializer omits polling their body stream.
+
 - Complete captures when HTTP/2 clients cancel before response headers arrive, releasing pending interception state.
 
 ### New features
