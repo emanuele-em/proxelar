@@ -6,6 +6,8 @@ Intercept mode pauses requests mid-flight so you can inspect, edit, and decide w
 
 When intercept is **on**, every request is held until you act on it. Nothing is forwarded automatically. When intercept is **off**, traffic flows through normally (still captured and displayed).
 
+A request whose body ends before it is complete, for example an upload the client stops sending before its `Content-Length` is reached, is not held. The client gets a `400` response, nothing is sent to the server, and the request is recorded with the part of the body that arrived, marked as truncated.
+
 ## TUI
 
 ### Toggle intercept

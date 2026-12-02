@@ -7,8 +7,6 @@
 
 ## [Unreleased]
 
-- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
-
 ### New features
 
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon). ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
@@ -17,6 +15,7 @@
 
 - Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged.
 - Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin.
+- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
 
 ### Dependencies
 
