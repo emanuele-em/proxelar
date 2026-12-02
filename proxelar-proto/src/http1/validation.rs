@@ -83,6 +83,7 @@ pub(crate) fn validate_request(
     validate_wire_lines(raw_head)?;
     validate_request_target(method, raw_target, uri)?;
     validate_host(version, headers)?;
+    validate_connection(headers, false)?;
     validate_framing(version, headers)
 }
 
@@ -93,6 +94,7 @@ pub(crate) fn validate_response(
     headers: &HeaderBlock,
 ) -> Result<HeaderSemantics, Http1Error> {
     validate_wire_lines(raw_head)?;
+    validate_connection(headers, true)?;
     let semantics = validate_framing(version, headers)?;
     if (status.is_informational() || status == StatusCode::NO_CONTENT)
         && (semantics.content_length.is_some() || semantics.transfer_encoded)
@@ -224,7 +226,6 @@ fn validate_framing(
     version: Version,
     headers: &HeaderBlock,
 ) -> Result<HeaderSemantics, Http1Error> {
-    validate_connection(headers)?;
     let content_length = parse_content_length(headers)?;
     let (transfer_encoded, chunked) = parse_transfer_encoding(version, headers)?;
     if content_length.is_some() && transfer_encoded {
@@ -240,7 +241,7 @@ fn validate_framing(
     })
 }
 
-fn validate_connection(headers: &HeaderBlock) -> Result<(), Http1Error> {
+fn validate_connection(headers: &HeaderBlock, response: bool) -> Result<(), Http1Error> {
     for value in headers.get_all("connection") {
         for token in value.split(|byte| *byte == b',') {
             let token = trim_ows(token);
@@ -249,6 +250,14 @@ fn validate_connection(headers: &HeaderBlock) -> Result<(), Http1Error> {
                     Http1ErrorKind::InvalidConnection,
                     "Connection contains an invalid field-name token",
                 ));
+            }
+            // RFC 9110 section 7.6.1 treats Transfer-Encoding as hop-by-hop.
+            // Origins such as NPR explicitly nominate it in responses. Keep
+            // the header until validate_framing chooses the chunk decoder;
+            // serializers then generate framing for the downstream protocol.
+            // Client routing/framing nominations remain strictly rejected.
+            if response && token.eq_ignore_ascii_case(b"transfer-encoding") {
+                continue;
             }
             if [
                 b"content-length".as_slice(),

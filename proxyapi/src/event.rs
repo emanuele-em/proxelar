@@ -28,7 +28,10 @@ pub enum ProxyEvent {
         /// final owner closes it. Serialization retains only the preview.
         #[serde(skip)]
         body_file: Option<std::sync::Arc<std::fs::File>>,
-        /// The request or response body was cancelled by its consumer.
+        /// The exchange ended before the proxy had a response to capture: the
+        /// client cancelled it (for example an HTTP/2 stream reset or a closed
+        /// connection), or the proxy abandoned it after an error. `response` is
+        /// then a synthetic, truncated `502 Bad Gateway`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },

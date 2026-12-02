@@ -190,7 +190,15 @@ impl Ssl {
 
         let generated = self.gen_cert(authority)?;
         let certificate = Arc::new(H3Certificate {
-            certificate_pem: generated.certificate_pem,
+            // Include the root so clients using a CA SPKI pin can build the
+            // same chain over QUIC as over TCP without importing a system CA.
+            certificate_pem: Bytes::from(
+                [
+                    generated.certificate_pem.as_ref(),
+                    self.ca_cert_pem.as_ref(),
+                ]
+                .concat(),
+            ),
             private_key_pem: generated.private_key_pem,
         });
         self.h3_cache
@@ -348,7 +356,15 @@ impl CertificateAuthority for Ssl {
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.private_key_der));
         let mut server_cfg = ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![generated.certificate], private_key)?;
+            // A trusted CA SPKI pin requires that CA to appear in the chain.
+            .with_single_cert(
+                vec![
+                    generated.certificate,
+                    CertificateDer::from_pem_slice(&self.ca_cert_pem)
+                        .map_err(|error| crate::error::Error::Other(error.to_string()))?,
+                ],
+                private_key,
+            )?;
 
         server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let server_cfg = Arc::new(server_cfg);
@@ -654,5 +670,13 @@ mod tests {
         assert!(first
             .private_key_pem
             .starts_with(b"-----BEGIN PRIVATE KEY-----"));
+        let chain = CertificateDer::pem_slice_iter(&first.certificate_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(
+            chain[1],
+            CertificateDer::from_pem_slice(&ssl.ca_cert_pem()).unwrap()
+        );
     }
 }

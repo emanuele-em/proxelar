@@ -514,6 +514,7 @@ async fn handle_native_connect<H: HttpHandler>(
                     return;
                 }
             };
+            super::disable_nagle(&server);
             if let Err(error) = super::raw::tunnel(
                 &mut client,
                 &mut server,
@@ -677,6 +678,7 @@ pub(super) async fn handle_captured_stream<I, H>(
                     return;
                 }
             };
+            super::disable_nagle(&upstream);
             if let Err(error) = super::raw::tunnel(
                 &mut stream,
                 &mut upstream,
