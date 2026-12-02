@@ -408,6 +408,81 @@ async fn client_stops_an_upload_after_an_early_closing_response() {
 }
 
 #[tokio::test]
+async fn client_reads_an_early_response_after_the_origin_stops_reading_the_upload() {
+    // The origin answers and closes without reading the upload, so writing the
+    // rest of the body fails while its response is already readable. Both
+    // become ready together and the driver picks one at random, so repeat to
+    // make a lost response practically certain to show up.
+    for _ in 0..32 {
+        let (client_io, mut peer) = tokio::io::duplex(128);
+        let peer_task = tokio::spawn(async move {
+            let mut request_head = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !request_head.ends_with(b"\r\n\r\n") {
+                peer.read_exact(&mut byte).await.unwrap();
+                request_head.push(byte[0]);
+            }
+            peer.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = Http1Client::new(client_io, ConnectionConfig::default());
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.send_request(request(
+                Method::POST,
+                "/",
+                ProxyBody::full(vec![b'x'; 64 * 1024]),
+            )),
+        )
+        .await
+        .expect("early response was blocked on the failed upload")
+        .expect("failed upload discarded the origin's response");
+        assert_eq!(response.head.status, StatusCode::PAYLOAD_TOO_LARGE);
+        peer_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn client_closes_the_connection_when_the_request_body_fails() {
+    let (client_io, mut peer) = tokio::io::duplex(1024);
+    let body = ProxyBody::from_frames([
+        Ok(BodyFrame::Data(Bytes::from_static(b"part"))),
+        Err(ProtocolError::new(ErrorKind::Io, "upload interrupted")),
+    ])
+    .with_exact_length(64)
+    .with_trailer_hint(false);
+
+    // The origin waits for the rest of the upload and never answers.
+    let peer_task = tokio::spawn(async move {
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).await.unwrap();
+        received
+    });
+
+    let client = Http1Client::new(client_io, ConnectionConfig::default());
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.send_request(request(Method::POST, "/", body)),
+    )
+    .await
+    .expect("failed upload waited for a response the origin cannot send")
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Io);
+    assert_eq!(error.message(), "upload interrupted");
+
+    let received = tokio::time::timeout(Duration::from_secs(1), peer_task)
+        .await
+        .expect("failed upload left the origin connection open")
+        .unwrap();
+    assert!(received.ends_with(b"\r\n\r\npart"));
+    assert!(client.is_closed());
+}
+
+#[tokio::test]
 async fn idle_read_timeout_is_reported() {
     let (_peer, server_io) = tokio::io::duplex(64);
     let config = ConnectionConfig {

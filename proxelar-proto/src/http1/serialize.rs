@@ -66,7 +66,9 @@ pub fn encode_response_head(head: &ResponseHead) -> Result<Bytes, Http1Error> {
     encode_headers(&mut output, &head.headers, false)?;
     output.extend_from_slice(b"\r\n");
 
-    validation::validate_response(&output, head.status, head.version, &head.headers)?;
+    // Interoperability for incoming zero-length 204 responses must not permit
+    // callers to generate the same invalid framing on outgoing responses.
+    validation::validate_response(&output, head.status, head.version, &head.headers, false)?;
     Ok(output.freeze())
 }
 

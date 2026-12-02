@@ -242,9 +242,16 @@ impl HeadParser {
                 format!("invalid response status: {error}"),
             )
         })?;
-        let headers = parse_headers(response.headers, source)?;
-        let semantics =
-            validation::validate_response(&input[..consumed], status, version, &headers)?;
+        let mut headers = parse_headers(response.headers, source)?;
+        let mut semantics =
+            validation::validate_response(&input[..consumed], status, version, &headers, true)?;
+        if status == StatusCode::NO_CONTENT && semantics.content_length == Some(0) {
+            // Some origins explicitly declare zero bytes on a bodyless 204.
+            // Validate all framing first, then remove this field so neither
+            // HTTP/1 nor HTTP/2 forwarding reproduces the invalid declaration.
+            headers.remove("content-length");
+            semantics.content_length = None;
+        }
 
         Ok(ParseStatus::Complete(ParsedResponseHead {
             head: ResponseHead::new(status, version, headers),
