@@ -396,6 +396,95 @@ async fn direct_driver_verifies_hostname_and_trust_chain() {
     );
 }
 
+/// Delegates verification and records the intermediates the server sent.
+#[derive(Debug)]
+struct RecordingVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    intermediates: std::sync::Mutex<Vec<Vec<CertificateDer<'static>>>>,
+}
+
+impl ServerCertVerifier for RecordingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        self.intermediates.lock().unwrap().push(
+            intermediates
+                .iter()
+                .map(|certificate| certificate.clone().into_owned())
+                .collect(),
+        );
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+#[tokio::test]
+async fn h3_handshake_sends_the_proxy_ca_after_the_leaf() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Arc::new(crate::ca::Ssl::load_or_generate(dir.path()).unwrap());
+    use rustls::pki_types::pem::PemObject as _;
+    let root = CertificateDer::from_pem_slice(&ca.ca_cert_pem()).unwrap();
+    let ca_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(ca_file.path(), ca.ca_cert_pem()).unwrap();
+    let trusted = crate::proxy::tls::h3_server_verifier(&crate::UpstreamTlsConfig::CaFileOnly(
+        ca_file.path().to_path_buf(),
+    ))
+    .unwrap();
+
+    // `dynamic` covers the SNI callback used by forward mode as well as the
+    // fixed certificate used by reverse mode.
+    for dynamic in [false, true] {
+        let config =
+            server_config(Arc::clone(&ca), "localhost:443".parse().unwrap(), dynamic).unwrap();
+        let listener = H3Listener::bind("127.0.0.1:0".parse().unwrap(), config)
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            listener.serve(|_| EchoService).await.unwrap();
+        });
+        let verifier = Arc::new(RecordingVerifier {
+            inner: trusted.clone(),
+            intermediates: std::sync::Mutex::default(),
+        });
+        within(connect_h3_candidate(address, "localhost", verifier.clone()))
+            .await
+            .unwrap();
+        task.abort();
+
+        let seen = verifier.intermediates.lock().unwrap();
+        assert_eq!(*seen, vec![vec![root.clone()]], "dynamic = {dynamic}");
+    }
+}
+
 struct PendingUpload(Option<oneshot::Sender<()>>);
 impl Stream for PendingUpload {
     type Item = Result<BodyFrame, ProtocolError>;
