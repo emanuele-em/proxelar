@@ -331,6 +331,7 @@ impl AppState {
                 id,
                 request,
                 response,
+                ..
             } => {
                 // Promote Pending → Complete in-place so the row doesn't jump.
                 if let Some(entry) = self
@@ -713,6 +714,8 @@ mod tests {
                 Bytes::new(),
                 1250,
             ),
+            cancelled: false,
+            body_file: None,
         });
 
         assert_eq!(state.pending_count(), 0);

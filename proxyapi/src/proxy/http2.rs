@@ -586,6 +586,7 @@ async fn handle_connect_tunnel<H: HttpHandler>(
                     return;
                 }
             };
+            super::disable_nagle(&server);
             let mut tunnel = tunnel;
             if let Err(error) = super::raw::tunnel(
                 &mut tunnel,
