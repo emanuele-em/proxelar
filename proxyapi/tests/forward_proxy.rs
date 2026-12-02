@@ -20,6 +20,254 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn native_interception_reads_policy_for_requests_and_replays() {
+    use proxyapi::{InterceptConfig, InterceptDecision};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (origin, origin_shutdown) = start_upstream_server().await;
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let policy = directory.path().join("allowed-method");
+    tokio::fs::write(&policy, "GET").await.unwrap();
+    let last_id = Arc::new(AtomicU64::new(0));
+    let observed_id = last_id.clone();
+    let intercept = InterceptConfig::with_handler(move |id, request| {
+        let policy = policy.clone();
+        let observed_id = observed_id.clone();
+        async move {
+            let allowed = tokio::fs::read_to_string(policy).await.unwrap();
+            observed_id.store(id, Ordering::SeqCst);
+            if request.method().as_str() == allowed {
+                InterceptDecision::Forward
+            } else {
+                InterceptDecision::Block {
+                    status: 403,
+                    body: Bytes::from_static(b"blocked by policy"),
+                }
+            }
+        }
+    });
+    assert!(intercept.is_enabled());
+    let (events, mut receiver) = mpsc::channel(10);
+    let (replay_tx, replay_rx) = mpsc::channel(1);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx: events,
+        ca_dir: directory.path().join("ca"),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept.clone()),
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: Some(replay_rx),
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+    for (method, status, body) in [
+        ("GET", 200, "forward response"),
+        ("POST", 403, "blocked by policy"),
+    ] {
+        let response = send_raw_request(addr, format!("{method} http://{origin}/policy HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        assert!(response.ends_with(body), "{response}");
+        let ProxyEvent::RequestComplete { id, response, .. } =
+            recv_request_complete(&mut receiver).await
+        else {
+            unreachable!();
+        };
+        assert_eq!(id, last_id.load(Ordering::SeqCst));
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(intercept.pending_count(), 0);
+    }
+    replay_tx
+        .send(ProxiedRequest::new(
+            http::Method::GET,
+            format!("http://{origin}/replay-policy").parse().unwrap(),
+            http::Version::HTTP_11,
+            proxyapi_models::HeaderBlock::new(),
+            Bytes::new(),
+            0,
+        ))
+        .await
+        .unwrap();
+    let ProxyEvent::RequestComplete { id, response, .. } =
+        recv_request_complete(&mut receiver).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(id, last_id.load(Ordering::SeqCst));
+    assert_eq!(response.body().as_ref(), b"forward response");
+    intercept.set_enabled(false);
+    let response = send_raw_request(addr, format!("POST http://{origin}/disabled HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(last_id.load(Ordering::SeqCst), id);
+    shutdown_tx.send(()).unwrap();
+    origin_shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn h2_reset_drops_pending_native_interception_io() {
+    use proxyapi::{InterceptConfig, InterceptDecision};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let lookup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lookup_addr = lookup.local_addr().unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (events, mut receiver) = mpsc::channel(10);
+    let intercept = InterceptConfig::with_handler(move |id, _| async move {
+        let mut stream = TcpStream::connect(lookup_addr).await.unwrap();
+        stream.write_u64(id).await.unwrap();
+        let _ = stream.read_u8().await;
+        InterceptDecision::Forward
+    });
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx: events,
+        ca_dir: directory.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept),
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+    let mut client = connect_h2(addr).await;
+    let response = client.send_request(
+        Request::builder()
+            .uri(format!(
+                "http://{}/pending-policy",
+                origin.local_addr().unwrap()
+            ))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let (mut policy_peer, _) = tokio::time::timeout(EVENT_TIMEOUT, lookup.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let id = policy_peer.read_u64().await.unwrap();
+    drop(response);
+    // A real reset must release the callback's socket while its policy server
+    // is still waiting, rather than leave a detached lookup task running.
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        let mut byte = [0; 1];
+        tokio::select! {
+            read = policy_peer.read(&mut byte) => assert_eq!(read.unwrap(), 0),
+            _ = origin.accept() => panic!("cancelled policy lookup reached the origin"),
+        }
+    })
+    .await
+    .unwrap();
+    let ProxyEvent::RequestComplete {
+        id: completed,
+        cancelled,
+        response,
+        ..
+    } = recv_request_complete(&mut receiver).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(completed, id);
+    assert!(cancelled);
+    assert!(response.body_metadata().truncated);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn forward_proxy_relays_204_with_zero_content_length_without_the_field() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_raw_response_server(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Origin: raw\r\n\r\n",
+    )
+    .await;
+    let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
+
+    let raw_response = send_raw_request(
+        proxy_addr,
+        format!(
+            "GET http://{upstream_addr}/empty HTTP/1.1\r\n\
+             Host: {upstream_addr}\r\n\
+             Connection: close\r\n\
+             \r\n"
+        ),
+    )
+    .await;
+
+    assert!(
+        raw_response.starts_with("HTTP/1.1 204 No Content\r\n"),
+        "unexpected response:\n{raw_response}"
+    );
+    assert_response_header(&raw_response, "x-origin", "raw");
+    assert!(
+        !raw_response.to_ascii_lowercase().contains("content-length"),
+        "204 response must not carry Content-Length:\n{raw_response}"
+    );
+    assert!(raw_response.ends_with("\r\n\r\n"), "{raw_response}");
+    let ProxyEvent::RequestComplete { response, .. } = recv_request_complete(&mut event_rx).await
+    else {
+        panic!("expected RequestComplete event");
+    };
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    assert!(response.body().is_empty());
+
+    let _ = shutdown_tx.send(());
+    let _ = upstream_shutdown.send(());
+    assert!(handle.await.unwrap().is_ok());
+}
+
+async fn start_raw_response_server(
+    response: &'static [u8],
+) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        tokio::select! {
+            result = listener.accept() => {
+                let Ok((mut stream, _)) = result else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
+            _ = &mut shutdown_rx => {}
+        }
+    });
+
+    (addr, shutdown_tx)
+}
+
+#[tokio::test]
 async fn interrupted_streaming_upload_closes_the_origin_connection() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();

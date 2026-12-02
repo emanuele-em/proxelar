@@ -10,6 +10,7 @@
 ### New features
 
 - **Disk body capture in the Rust API:** `Proxy::with_body_capture_directory` and `CapturingHandler::with_body_capture_directory` stream response bodies into anonymous temporary files instead of memory, applying backpressure with bounded buffers. A complete capture is available as `ProxyEvent::RequestComplete::body_file`; `ProxyConfig::body_capture_limit` bounds each file.
+- **Interception callbacks in the Rust API:** `InterceptConfig::with_handler` decides intercepted requests with an async Rust callback, awaited in the request task, instead of a UI answering `RequestIntercepted` events. The callback can forward, edit or block each request. If the client cancels, the callback's future is dropped.
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon). ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
 
 ### Bug fixes
@@ -21,6 +22,8 @@
 - Fixed responses recorded as complete when the client stopped reading them partway: their body is now marked truncated and the exchange as cancelled.
 - Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away. ([#230](https://github.com/emanuele-em/proxelar/pull/230) by @pirate)
 - Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
+- Fixed `204 No Content` responses that carry `Content-Length: 0`, which some servers send, failing with `502 Bad Gateway`. Proxelar now forwards them without that field. A `204` with a nonzero `Content-Length` or with `Transfer-Encoding` is still rejected.
+- Fixed Linux queueing several megabytes of unsent response data in memory for each slow client: once 512 KiB is waiting to be sent to a client, the proxy waits for that client before writing more, and streamed responses are read from upstream only as fast as the client takes them.
 - Fixed a client whose upload broke off part way waiting up to 30 seconds for its `502`, while the origin kept waiting for the rest of the upload: the proxy now answers right away and closes the upstream HTTP/1 connection.
 
 ### Dependencies

@@ -191,6 +191,7 @@ impl Listener {
             Self::Tcp(listener) => {
                 let (stream, address) = listener.accept().await?;
                 disable_nagle(&stream);
+                limit_unsent_bytes(&stream);
                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
             }
             #[cfg(unix)]
@@ -775,11 +776,39 @@ pub(super) fn disable_nagle(stream: &TcpStream) {
     }
 }
 
+/// Unsent bytes the kernel may queue on an accepted client socket
+/// (`TCP_NOTSENT_LOWAT`). By default Linux lets the send buffer autotune up to
+/// several megabytes (`net.ipv4.tcp_wmem`), most of which a slow reader leaves
+/// unsent. Bytes already in flight do not count towards this limit, so the
+/// congestion window keeps autotuning and fast or high-latency clients keep
+/// their throughput.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TCP_NOTSENT_LOWAT: u32 = 512 * 1024;
+
+/// Make writes to a client wait once the kernel holds `TCP_NOTSENT_LOWAT`
+/// unsent bytes for it.
+///
+/// The wait reaches the response body stream, so for a slow client the proxy
+/// reads the upstream response only as fast as the client takes it instead of
+/// filling a multi-megabyte kernel queue. This is a memory setting only, so a
+/// failure is logged and the connection is still served. Other systems keep
+/// their default: socket2 sets the option only on Linux and Android, and
+/// setting it directly would need `unsafe`.
+fn limit_unsent_bytes(stream: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(error) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(TCP_NOTSENT_LOWAT) {
+        tracing::debug!("Failed to limit unsent TCP bytes: {error}");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
+}
+
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(listener) => {
             let (stream, address) = listener.accept().await?;
             disable_nagle(&stream);
+            limit_unsent_bytes(&stream);
             Ok((stream, address))
         }
         None => std::future::pending().await,
@@ -862,20 +891,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepted_tcp_sockets_disable_nagle() {
+    async fn accepted_tcp_sockets_are_configured() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
         assert!(accepted.nodelay().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(
+            socket2::SockRef::from(&accepted)
+                .tcp_notsent_lowat()
+                .unwrap(),
+            TCP_NOTSENT_LOWAT
+        );
 
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
         let (accepted, _) = Listener::Tcp(listener).accept().await.unwrap();
         match accepted {
-            ClientStream::Tcp(stream) => assert!(stream.nodelay().unwrap()),
+            ClientStream::Tcp(stream) => {
+                assert!(stream.nodelay().unwrap());
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                assert_eq!(
+                    socket2::SockRef::from(&stream).tcp_notsent_lowat().unwrap(),
+                    TCP_NOTSENT_LOWAT
+                );
+            }
             #[cfg(unix)]
             ClientStream::Unix(_) => panic!("expected TCP socket"),
         }
