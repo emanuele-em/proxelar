@@ -45,6 +45,7 @@ Press `/` to enter filter mode. Plain text searches across the flow. Use `column
 | `method:POST` | rows whose method contains `POST` |
 | `host:github` | rows whose host contains `github` |
 | `path:/api` | rows whose path contains `/api` |
+| `url_prefix:https://api.test/v1/` | rows whose full URL starts with `https://api.test/v1/`, case included |
 | `status:404` | rows whose status contains `404` |
 | `status:4xx` | rows whose status is between 400 and 499; also `1xx`, `2xx`, `3xx`, `5xx` |
 | `type:json` | rows whose content-type contains `json` |
@@ -53,7 +54,7 @@ Press `/` to enter filter mode. Plain text searches across the flow. Use `column
 | `body:error` | request or response body contains `error` |
 | `header:x-trace` | request or response header contains `x-trace` |
 
-Column names are case-insensitive. Combine terms with `&`, `|`, `!`, parentheses, or implicit AND. Press `Enter` to apply, `Esc` to cancel.
+Column names are case-insensitive, and so are values except for `url_prefix:`, which compares the URL exactly like the `url_prefix` of [routing rules](guides/rules-and-api.md). Quote a value that contains spaces or `&`, `|`, `!`, `(`, `)`: `url_prefix:'https://api.test/search?a=1&b=2'`. Combine terms with `&`, `|`, `!`, parentheses, or implicit AND. Press `Enter` to apply, `Esc` to cancel.
 
 ## Terminal
 

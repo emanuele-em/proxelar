@@ -14,6 +14,7 @@
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon). ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
 - **Status classes in filters:** the TUI, web GUI and API filters accept `status:2xx`, `status:4xx` and the other status classes, so `status:4xx | status:5xx` selects every error response without listing codes. `status:404` and other values still match as before.
 - **Filters for flows stored without bodies:** in the Rust API, `FlowFilter::parse_http_metadata` accepts only terms that read the method, URL, protocol, status, headers, and body length, and rejects free text, `body:`, `time:` and `duration:` terms. An application that keeps flows without their bodies can then not select one for the wrong reason, such as `!body:token` matching every empty body.
+- **URL prefixes in filters:** `url_prefix:https://api.test/v1/` selects flows whose full URL starts with that text, case included, the way the `url_prefix` of routing rules matches. Unlike `url:`, it does not match a URL that only mentions the text later, such as in its query.
 
 ### Bug fixes
 
