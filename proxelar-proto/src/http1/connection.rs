@@ -492,12 +492,31 @@ fn prepare_response_framing(
     }
 }
 
+/// Why a message body could not be written in full.
+#[derive(Debug)]
+enum BodyWriteError {
+    /// The body stream failed or did not match its framing, so the peer can
+    /// never receive a complete message.
+    Body(ProtocolError),
+    /// Writing to the peer failed. The peer may still have sent a response
+    /// before it stopped reading, such as an early `413` before closing.
+    Io(ProtocolError),
+}
+
+impl From<BodyWriteError> for ProtocolError {
+    fn from(error: BodyWriteError) -> Self {
+        match error {
+            BodyWriteError::Body(error) | BodyWriteError::Io(error) => error,
+        }
+    }
+}
+
 async fn write_body<W>(
     writer: &mut W,
     mut body: ProxyBody,
     framing: BodyFraming,
     write_timeout: Duration,
-) -> Result<(), ProtocolError>
+) -> Result<(), BodyWriteError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -506,11 +525,20 @@ where
     }
     let mut encoder = BodyEncoder::new(framing);
     while let Some(frame) = body.next().await {
-        let encoded = encoder.encode(frame?).map_err(protocol_error)?;
-        write_bytes(writer, &encoded, write_timeout).await?;
+        let encoded = frame
+            .and_then(|frame| encoder.encode(frame).map_err(protocol_error))
+            .map_err(BodyWriteError::Body)?;
+        write_bytes(writer, &encoded, write_timeout)
+            .await
+            .map_err(BodyWriteError::Io)?;
     }
-    let terminal = encoder.finish().map_err(protocol_error)?;
-    write_bytes(writer, &terminal, write_timeout).await
+    let terminal = encoder
+        .finish()
+        .map_err(protocol_error)
+        .map_err(BodyWriteError::Body)?;
+    write_bytes(writer, &terminal, write_timeout)
+        .await
+        .map_err(BodyWriteError::Io)
 }
 
 struct BodyChannel {
@@ -743,18 +771,18 @@ async fn run_client(
                 Box::pin(read_final_response_head(&mut reader, &mut buffer, config));
             tokio::select! {
                 result = read_head.as_mut() => result,
-                result = write_request.as_mut() => {
-                    match result {
-                        Ok(()) => {
-                            write_result = Some(Ok(()));
-                            read_head.await
-                        }
-                        // A failed upload cannot complete the origin's request.
-                        // Waiting for its response would retain both sockets
-                        // until the response-header deadline despite that error.
-                        Err(error) => Err(error),
+                result = write_request.as_mut() => match result {
+                    // A failed request body cannot complete the origin's
+                    // request. Waiting for its response would hold the
+                    // connection until the read timeout.
+                    Err(BodyWriteError::Body(error)) => Err(error),
+                    // After a failed write the origin may still have answered,
+                    // e.g. with an early 413 before it closed. Read it.
+                    result => {
+                        write_result = Some(result.map_err(ProtocolError::from));
+                        read_head.await
                     }
-                }
+                },
             }
         };
         let (informational, head, semantics) = match parsed {
@@ -824,7 +852,7 @@ async fn run_client(
                     result
                 }
                 result = write_request.as_mut() => {
-                    write_result = Some(result);
+                    write_result = Some(result.map_err(ProtocolError::from));
                     read_body.as_mut().await
                 }
             }
@@ -832,7 +860,7 @@ async fn run_client(
         drop(read_body);
         drop(body_tx);
         if finish_request_after_response {
-            write_result = Some(write_request.as_mut().await);
+            write_result = Some(write_request.as_mut().await.map_err(ProtocolError::from));
         }
         drop(write_request);
         drop(reader);
@@ -874,12 +902,14 @@ async fn write_request_body<I>(
     body: ProxyBody,
     framing: BodyFraming,
     config: ConnectionConfig,
-) -> Result<(), ProtocolError>
+) -> Result<(), BodyWriteError>
 where
     I: AsyncWrite + Unpin,
 {
     write_body(io, body, framing, config.write_timeout).await?;
-    flush(io, config.write_timeout).await
+    flush(io, config.write_timeout)
+        .await
+        .map_err(BodyWriteError::Io)
 }
 
 fn prepare_request_framing(request: &mut ProxyRequest) -> Result<BodyFraming, ProtocolError> {
