@@ -625,6 +625,48 @@ async fn forward_proxy_capture_preserves_interleaved_duplicate_header_order() {
 }
 
 #[tokio::test]
+async fn forward_proxy_relays_204_with_zero_content_length_without_the_field() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_raw_response_server(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Origin: raw\r\n\r\n",
+    )
+    .await;
+    let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
+
+    let raw_response = send_raw_request(
+        proxy_addr,
+        format!(
+            "GET http://{upstream_addr}/empty HTTP/1.1\r\n\
+             Host: {upstream_addr}\r\n\
+             Connection: close\r\n\
+             \r\n"
+        ),
+    )
+    .await;
+
+    assert!(
+        raw_response.starts_with("HTTP/1.1 204 No Content\r\n"),
+        "unexpected response:\n{raw_response}"
+    );
+    assert_response_header(&raw_response, "x-origin", "raw");
+    assert!(
+        !raw_response.to_ascii_lowercase().contains("content-length"),
+        "204 response must not carry Content-Length:\n{raw_response}"
+    );
+    assert!(raw_response.ends_with("\r\n\r\n"), "{raw_response}");
+    let ProxyEvent::RequestComplete { response, .. } = recv_request_complete(&mut event_rx).await
+    else {
+        panic!("expected RequestComplete event");
+    };
+    assert_eq!(response.status(), http::StatusCode::NO_CONTENT);
+    assert!(response.body().is_empty());
+
+    let _ = shutdown_tx.send(());
+    let _ = upstream_shutdown.send(());
+    assert!(handle.await.unwrap().is_ok());
+}
+
+#[tokio::test]
 async fn forward_proxy_forwards_h2c_absolute_http_and_emits_http2_capture() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
@@ -1447,6 +1489,39 @@ async fn start_upstream_server() -> (SocketAddr, tokio::sync::oneshot::Sender<()
                 }
                 _ = &mut shutdown_rx => break,
             }
+        }
+    });
+
+    (addr, shutdown_tx)
+}
+
+/// Answers one HTTP/1 request with `response` verbatim, bypassing hyper's own
+/// response normalization so tests can send framing that origins emit.
+async fn start_raw_response_server(
+    response: &'static [u8],
+) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        tokio::select! {
+            result = listener.accept() => {
+                let Ok((mut stream, _)) = result else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
+            _ = &mut shutdown_rx => {}
         }
     });
 

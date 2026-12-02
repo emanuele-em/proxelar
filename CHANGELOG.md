@@ -22,6 +22,7 @@
 - Fixed responses recorded as complete when the client stopped reading them partway: their body is now marked truncated and the exchange as cancelled.
 - Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away. ([#230](https://github.com/emanuele-em/proxelar/pull/230) by @pirate)
 - Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
+- Fixed `204 No Content` responses that carry `Content-Length: 0`, which some servers send, failing with `502 Bad Gateway`. Proxelar now forwards them without that field. A `204` with a nonzero `Content-Length` or with `Transfer-Encoding` is still rejected.
 
 ### Dependencies
 
