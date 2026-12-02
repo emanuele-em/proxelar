@@ -558,9 +558,11 @@ impl Drop for CapturingHandler {
         let Some(request) = self.take_captured_request() else {
             return;
         };
-        // HTTP/2 RST_STREAM drops the service future even while it awaits the
-        // origin's headers. Body capture does not exist yet in that interval.
-        // Normal response and WebSocket paths transfer ownership out first.
+        // Reached when the exchange is dropped before a response took ownership
+        // of the request: a client cancel (an HTTP/2 RST_STREAM drops the service
+        // future even while it awaits the origin's headers) or an error path that
+        // returns without a response. Normal response and WebSocket paths take
+        // the request out first, so they never get here.
         let response = ProxiedResponse::new_with_body_metadata(
             http::StatusCode::BAD_GATEWAY,
             request.version(),
@@ -1187,19 +1189,37 @@ impl CapturingHandler {
             return CompatRequestOrResponse::Request(req);
         }
 
-        let mut request_body = match collect_body(incoming, self.body_capture_limit, "request")
-            .await
-        {
-            BodyCollection::Complete(body) => RequestBody::Buffered(body),
-            BodyCollection::Exceeded { captured, body } => {
-                RequestBody::Streaming { captured, body }
-            }
-            BodyCollection::Failed { captured, body } => {
-                let request = self
-                    .forward_request_from_body(parts, RequestBody::Streaming { captured, body });
-                return CompatRequestOrResponse::Request(request);
-            }
-        };
+        let mut request_body =
+            match collect_body(incoming, self.body_capture_limit, "request").await {
+                BodyCollection::Complete(body) => RequestBody::Buffered(body),
+                BodyCollection::Exceeded { captured, body } => {
+                    RequestBody::Streaming { captured, body }
+                }
+                BodyCollection::Failed { captured, .. } => {
+                    // Forwarding a truncated declared body leaves the origin waiting
+                    // for bytes the client can no longer send, retaining both sockets.
+                    let metadata = BodyMetadata {
+                        truncated: true,
+                        total_seen: captured.len(),
+                    };
+                    self.captured_request = Some(CapturedRequest::buffered(
+                        ProxiedRequest::new_with_body_metadata(
+                            parts.method,
+                            parts.uri,
+                            parts.version,
+                            ordered_headers(&parts.headers, &parts.extensions),
+                            captured,
+                            metadata,
+                            now_millis(),
+                        ),
+                    ));
+                    return CompatRequestOrResponse::Response(self.synthetic_response(
+                        http::StatusCode::BAD_REQUEST,
+                        http::HeaderMap::new(),
+                        Bytes::from_static(b"Incomplete request body"),
+                    ));
+                }
+            };
 
         // Run Lua on_request hook (if scripting is enabled and a script is loaded).
         // This runs synchronously with the complete body or the capped snapshot.
