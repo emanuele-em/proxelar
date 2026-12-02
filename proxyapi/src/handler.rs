@@ -1281,6 +1281,11 @@ impl CapturingHandler {
     }
 }
 
+enum RuleResponseBody {
+    Full(Bytes),
+    Stream(ProxyBody),
+}
+
 impl CapturingHandler {
     async fn handle_compat_request(&mut self, req: Request<ProxyBody>) -> CompatRequestOrResponse {
         // Assign a stable ID at request start so that RequestIntercepted and
@@ -1294,52 +1299,69 @@ impl CapturingHandler {
                 .apply(&parts.method, &mut parts.uri, &mut parts.headers)
                 .await;
             synchronize_preserved_headers(&parts.headers, &mut parts.extensions);
-            match outcome {
-                Ok(crate::rules::RuleOutcome::Forward) => {}
+            let response = match outcome {
+                Ok(crate::rules::RuleOutcome::Forward) => None,
                 Ok(crate::rules::RuleOutcome::Respond {
                     status,
                     headers,
                     body,
-                }) => {
-                    let (captured, metadata) =
-                        match collect_body(incoming, self.preview_limit(), "request").await {
-                            BodyCollection::Complete(body) => {
-                                let metadata = BodyMetadata::complete(body.data.len());
-                                (body.data, metadata)
-                            }
-                            BodyCollection::Exceeded { captured, .. } => {
-                                let metadata = BodyMetadata {
-                                    truncated: true,
-                                    total_seen: captured.len(),
-                                };
-                                (captured, metadata)
-                            }
-                            BodyCollection::Failed { captured, .. } => {
-                                let metadata = BodyMetadata {
-                                    truncated: true,
-                                    total_seen: captured.len(),
-                                };
-                                (captured, metadata)
-                            }
-                        };
-                    self.captured_request = Some(CapturedRequest::buffered(
-                        ProxiedRequest::new_with_body_metadata(
-                            parts.method,
-                            parts.uri,
-                            parts.version,
-                            ordered_headers(&parts.headers, &parts.extensions),
-                            captured,
-                            metadata,
-                            now_millis(),
-                        ),
-                    ));
-                    return CompatRequestOrResponse::Response(
-                        self.synthetic_response(status, headers, body),
-                    );
-                }
+                }) => Some((status, headers, RuleResponseBody::Full(body))),
+                Ok(crate::rules::RuleOutcome::RespondStream {
+                    status,
+                    headers,
+                    body,
+                }) => Some((status, headers, RuleResponseBody::Stream(body))),
                 Err(error) => {
                     tracing::warn!("Route rule error (passing through): {error}");
+                    None
                 }
+            };
+            if let Some((status, headers, response_body)) = response {
+                let (captured, metadata) =
+                    match collect_body(incoming, self.preview_limit(), "request").await {
+                        BodyCollection::Complete(body) => {
+                            let metadata = BodyMetadata::complete(body.data.len());
+                            (body.data, metadata)
+                        }
+                        BodyCollection::Exceeded { captured, .. } => {
+                            let metadata = BodyMetadata {
+                                truncated: true,
+                                total_seen: captured.len(),
+                            };
+                            (captured, metadata)
+                        }
+                        BodyCollection::Failed { captured, .. } => {
+                            let metadata = BodyMetadata {
+                                truncated: true,
+                                total_seen: captured.len(),
+                            };
+                            (captured, metadata)
+                        }
+                    };
+                self.captured_request = Some(CapturedRequest::buffered(
+                    ProxiedRequest::new_with_body_metadata(
+                        parts.method,
+                        parts.uri,
+                        parts.version,
+                        ordered_headers(&parts.headers, &parts.extensions),
+                        captured,
+                        metadata,
+                        now_millis(),
+                    ),
+                ));
+                let response = match response_body {
+                    RuleResponseBody::Full(bytes) => {
+                        self.synthetic_response(status, headers, bytes)
+                    }
+                    RuleResponseBody::Stream(body) => {
+                        // Capture mapped files like upstream bodies: the
+                        // preview honours the capture limit and disk capture,
+                        // and the client still reads the file as it streams.
+                        let (parts, _) = synthetic_response_parts(status, headers, Bytes::new());
+                        self.stream_response(parts, body).await
+                    }
+                };
+                return CompatRequestOrResponse::Response(response);
             }
         }
         if !self.should_buffer_request() {
