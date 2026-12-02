@@ -105,6 +105,29 @@ impl FlowFilter {
         Ok(Self { expression })
     }
 
+    /// Parse a filter that only reads HTTP metadata: the method, URL,
+    /// protocol, status, headers, and body length.
+    ///
+    /// Use it when the flows you match do not keep their bodies, such as an
+    /// index of stored responses. Terms that read bodies or capture
+    /// timestamps (free text, `body:`, `request_body:`, `response_body:`,
+    /// `time:`, and `duration:`) are rejected, even inside `!` or a group, so
+    /// an empty body cannot make `!body:token` select every flow. `size:`
+    /// reads [`ProxiedResponse::body_metadata`], so build such responses with
+    /// [`ProxiedResponse::new_with_body_metadata`].
+    ///
+    /// Match the parsed filter with [`FlowFilter::matches`] as usual.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when [`FlowFilter::parse`] does, or when a term needs
+    /// data other than HTTP metadata.
+    pub fn parse_http_metadata(input: &str) -> Result<Self, FilterParseError> {
+        let filter = Self::parse(input)?;
+        filter.expression.validate_http_metadata()?;
+        Ok(filter)
+    }
+
     pub fn matches(
         &self,
         request: &ProxiedRequest,
@@ -139,6 +162,42 @@ impl FlowFilter {
 }
 
 impl Expression {
+    fn validate_http_metadata(&self) -> Result<(), FilterParseError> {
+        match self {
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.validate_http_metadata()?;
+                right.validate_http_metadata()
+            }
+            Self::Not(inner) => inner.validate_http_metadata(),
+            Self::MatchAll => Ok(()),
+            Self::Term(term) => {
+                let rejected = match term.field {
+                    Field::Method
+                    | Field::Host
+                    | Field::Path
+                    | Field::Url
+                    | Field::Proto
+                    | Field::Status
+                    | Field::ContentType
+                    | Field::Size
+                    | Field::Header
+                    | Field::RequestHeader
+                    | Field::ResponseHeader => return Ok(()),
+                    Field::Any => format!("free-text term '{}' searches bodies", term.needle),
+                    Field::Body => "body: reads bodies".to_owned(),
+                    Field::RequestBody => "request_body: reads bodies".to_owned(),
+                    Field::ResponseBody => "response_body: reads bodies".to_owned(),
+                    Field::Time => "time: reads capture timestamps".to_owned(),
+                    Field::Duration => "duration: reads capture timestamps".to_owned(),
+                };
+                Err(FilterParseError::new(format!(
+                    "{rejected}; HTTP metadata filters accept method, host, path, url, proto, \
+                     status, type, size, header, request_header, and response_header"
+                )))
+            }
+        }
+    }
+
     fn matches(
         &self,
         request: &ProxiedRequest,
@@ -743,6 +802,55 @@ mod tests {
                 "filter should match: {filter}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_filters_reject_unavailable_fields_inside_boolean_expressions() {
+        let (request, response) = exchange();
+        for expression in [
+            "",
+            "method:POST & !(status:4xx | status:5xx)",
+            "host:example.test & path:/items & url:q=one",
+            "header:x-trace & request-header:alpha & response-header:json",
+            "type:json & size:15b",
+            "proto:https & ~m post & ~s 201 & ~d example & ~t json & ~h x-trace",
+        ] {
+            assert!(
+                FlowFilter::parse_http_metadata(expression)
+                    .unwrap()
+                    .matches(&request, Some(&response), false),
+                "{expression}"
+            );
+        }
+        for (expression, reason) in [
+            ("body:result", "body: reads bodies"),
+            ("!body:result", "body: reads bodies"),
+            ("~b result", "body: reads bodies"),
+            (
+                "method:POST | !response-body:result",
+                "response_body: reads bodies",
+            ),
+            (
+                "!(request-body:request & status:200)",
+                "request_body: reads bodies",
+            ),
+            ("time:1000", "time: reads capture timestamps"),
+            ("duration:1s", "duration: reads capture timestamps"),
+            ("unknown:value", "free-text term 'unknown:value'"),
+            ("status:200 payload", "free-text term 'payload'"),
+        ] {
+            assert!(FlowFilter::parse(expression).is_ok(), "{expression}");
+            let error = FlowFilter::parse_http_metadata(expression)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(reason), "{expression}: {error}");
+            assert!(error.contains("accept method, host"), "{error}");
+        }
+        // Syntax errors are reported as they are by `parse`.
+        assert_eq!(
+            FlowFilter::parse_http_metadata("status:200 &"),
+            FlowFilter::parse("status:200 &")
+        );
     }
 
     #[test]
