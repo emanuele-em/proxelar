@@ -42,7 +42,7 @@ getrandom = "0.4"
 time = "0.3"
 moka = { version = "0.12", features = ["future"] }
 tokio = { version = "1.52", features = ["rt", "net", "io-util", "macros", "sync", "time", "fs"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 async-trait = "0.1"
 bstr = "1.11"
 jiff = "1"

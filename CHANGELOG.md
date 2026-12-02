@@ -11,6 +11,8 @@
 
 ### New features
 
+- Stream files served by `map_local` with bounded reads and preserve their `Content-Length` on HEAD without reading the file body.
+
 - `InterceptDecision::Respond` and `RespondStream` return responses with ordered headers; streamed responses retain backpressure and emit completion metadata without buffering or recapturing their bodies.
 
 - `Proxy::with_body_capture_directory` and `CapturingHandler::with_body_capture_directory` stream response captures into anonymous temporary files with bounded memory. Completed files are available through `ProxyEvent::RequestComplete::body_file`.

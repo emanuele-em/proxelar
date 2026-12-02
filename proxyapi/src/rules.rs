@@ -3,9 +3,13 @@
 use std::path::{Component, Path, PathBuf};
 
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use proxelar_proto::{BodyFrame, ErrorKind, ProtocolError, ProxyBody};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
+use tokio_util::io::ReaderStream;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RouteRules {
@@ -69,6 +73,11 @@ pub enum RuleOutcome {
         status: StatusCode,
         headers: HeaderMap,
         body: Bytes,
+    },
+    RespondStream {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: ProxyBody,
     },
 }
 
@@ -267,25 +276,52 @@ impl RouteRules {
                             "map_local symlink escapes the configured directory".to_owned(),
                         ));
                     }
-                    return match tokio::fs::read(&canonical_path).await {
-                        Ok(mut body) => {
-                            if method == Method::HEAD {
-                                body.clear();
-                            }
-                            let mut response_headers = HeaderMap::new();
-                            response_headers.insert(
-                                http::header::CONTENT_TYPE,
-                                HeaderValue::from_static(content_type_for_path(&canonical_path)),
-                            );
-                            Ok(response(StatusCode::OK, response_headers, body))
+                    let file = match tokio::fs::File::open(&canonical_path).await {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(response(
+                                StatusCode::NOT_FOUND,
+                                HeaderMap::new(),
+                                "Mapped local file not found",
+                            ));
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(response(
-                            StatusCode::NOT_FOUND,
-                            HeaderMap::new(),
-                            "Mapped local file not found",
-                        )),
-                        Err(error) => Err(RuleError::Io(error)),
+                        Err(error) => return Err(RuleError::Io(error)),
                     };
+                    let metadata = file.metadata().await?;
+                    if !metadata.is_file() {
+                        return Err(RuleError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Mapped local path is not a regular file",
+                        )));
+                    }
+                    let size = metadata.len();
+                    let mut response_headers = HeaderMap::new();
+                    response_headers.insert(
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static(content_type_for_path(&canonical_path)),
+                    );
+                    response_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(size));
+                    // HEAD describes the same file as GET without consuming its
+                    // payload. Keeping its length also avoids a second stat/read.
+                    if method == Method::HEAD {
+                        return Ok(response(StatusCode::OK, response_headers, ""));
+                    }
+                    // Read only as the downstream polls, with a fixed maximum
+                    // buffer. Take prevents later appends exceeding our length.
+                    let capacity = size.clamp(1, 64 * 1024) as usize;
+                    let stream =
+                        ReaderStream::with_capacity(file.take(size), capacity).map(|chunk| {
+                            chunk.map(BodyFrame::Data).map_err(|error| {
+                                ProtocolError::new(ErrorKind::Io, error.to_string())
+                            })
+                        });
+                    return Ok(RuleOutcome::RespondStream {
+                        status: StatusCode::OK,
+                        headers: response_headers,
+                        body: ProxyBody::new(stream)
+                            .with_exact_length(size)
+                            .with_trailer_hint(false),
+                    });
                 }
                 RouteRule::Redirect {
                     url_prefix,
@@ -429,6 +465,88 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn map_local_head_preserves_large_file_length() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("proxyapi-tests");
+        // A real executable exercises a large existing file without constructing
+        // a matching whole-file allocation in the test itself.
+        tokio::fs::copy(std::env::current_exe().unwrap(), &path)
+            .await
+            .unwrap();
+        let size = tokio::fs::metadata(&path).await.unwrap().len();
+        assert!(size > 64 * 1024);
+        let mut rules = RouteRules::default();
+        rules
+            .map_local("https://news.ycombinator.com/", directory.path())
+            .unwrap();
+        let mut uri = "https://news.ycombinator.com/proxyapi-tests"
+            .parse()
+            .unwrap();
+        let RuleOutcome::Respond {
+            status,
+            headers,
+            body,
+        } = rules
+            .apply(&Method::HEAD, &mut uri, &mut HeaderMap::new())
+            .await
+            .unwrap()
+        else {
+            panic!("expected local response")
+        };
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[http::header::CONTENT_LENGTH], size.to_string());
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn map_local_streams_large_file_in_bounded_frames() {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncReadExt;
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("proxyapi-tests");
+        tokio::fs::copy(std::env::current_exe().unwrap(), &path)
+            .await
+            .unwrap();
+        let size = tokio::fs::metadata(&path).await.unwrap().len();
+        assert!(size > 64 * 1024);
+        let mut rules = RouteRules::default();
+        rules
+            .map_local("https://news.ycombinator.com/", directory.path())
+            .unwrap();
+        let mut uri = "https://news.ycombinator.com/proxyapi-tests"
+            .parse()
+            .unwrap();
+        let RuleOutcome::RespondStream {
+            status, mut body, ..
+        } = rules
+            .apply(&Method::GET, &mut uri, &mut HeaderMap::new())
+            .await
+            .unwrap()
+        else {
+            panic!("expected local response")
+        };
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = tokio::fs::File::open(path).await.unwrap();
+        let mut total = 0;
+        while let Some(frame) = body.next().await {
+            let crate::BodyFrame::Data(data) = frame.unwrap() else {
+                panic!("unexpected trailers")
+            };
+            assert!(
+                data.len() <= 64 * 1024,
+                "mapped file was buffered into a {}-byte frame",
+                data.len()
+            );
+            let mut bytes = vec![0; data.len()];
+            expected.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(data.as_ref(), bytes);
+            total += data.len() as u64;
+        }
+        assert_eq!(total, size);
+        assert_eq!(expected.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn applies_remote_header_mock_redirect_and_local_rules() {
         let directory = tempdir().unwrap();
         std::fs::write(directory.path().join("index.html"), "local home").unwrap();
@@ -468,11 +586,11 @@ mod tests {
             .await
             .unwrap()
         {
-            RuleOutcome::Respond { status, body, .. } => {
+            RuleOutcome::RespondStream { status, body, .. } => {
                 assert_eq!(status, StatusCode::OK);
-                assert_eq!(body, "local home");
+                assert_eq!(body.collect().await.unwrap().data, "local home");
             }
-            RuleOutcome::Forward => panic!("expected local response"),
+            _ => panic!("expected local response"),
         }
 
         rules.rules = vec![RouteRule::Mock {
