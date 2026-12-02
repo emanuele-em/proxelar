@@ -22,6 +22,8 @@
 ### Dependencies
 
 - Fixed a stack overflow advisory in `url` (RUSTSEC-2026-0592): it is now at least 2.5.9. heapless is updated to 0.9.4 for RUSTSEC-2026-0578. ([#223](https://github.com/emanuele-em/proxelar/pull/223) by @emanuele-em)
+- Fixed an out-of-bounds read on malformed IPv6 extension headers in `etherparse`, used by WireGuard mode (RUSTSEC-2026-0596): it is now at least 0.16.1.
+- RUSTSEC-2026-0620 in `curve25519-dalek` 4.1.3, used by WireGuard mode through `boringtun`, does not affect Proxelar: it only applies to the AVX-512 backend, which the 4.x series enables only on nightly Rust, and Proxelar is built with stable Rust. The dependency checks ignore it until `boringtun` moves to a patched release.
 
 ### Updating from 0.7
 
