@@ -20,6 +20,157 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn disk_capture_emits_complete_file_and_saves_an_honest_session_preview() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(100);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: directory.path().join("ca"),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: None,
+        body_capture_limit: None,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let proxy =
+        Proxy::new(config).with_body_capture_directory(Some(directory.path().to_path_buf()));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(proxy.start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+    let response = send_raw_request(addr, format!(
+        "GET http://{upstream_addr}/disk HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    )).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("forward response"), "{response}");
+    let event = recv_request_complete(&mut event_rx).await;
+    let ProxyEvent::RequestComplete {
+        response,
+        body_file,
+        cancelled,
+        ..
+    } = &event
+    else {
+        unreachable!();
+    };
+    assert!(!cancelled);
+    assert!(response.body().is_empty());
+    assert!(response.body_metadata().truncated);
+    assert_eq!(response.body_metadata().total_seen, 16);
+    let mut file = body_file.as_deref().expect("complete disk capture");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    assert_eq!(bytes, b"forward response");
+
+    let serialized = serde_json::to_vec(&event).unwrap();
+    let restored: ProxyEvent = serde_json::from_slice(&serialized).unwrap();
+    let ProxyEvent::RequestComplete {
+        body_file,
+        response,
+        ..
+    } = &restored
+    else {
+        unreachable!();
+    };
+    assert!(body_file.is_none());
+    assert!(response.body_metadata().truncated);
+    let mut recorder = proxyapi::SessionRecorder::new(0);
+    recorder.record(&restored);
+    let session = directory.path().join("session.json");
+    proxyapi::session::save_session(&session, recorder.session()).unwrap();
+    let loaded = proxyapi::session::load_session(&session).unwrap();
+    assert!(loaded.flows[0].response.body().is_empty());
+    assert!(loaded.flows[0].response.body_metadata().truncated);
+    assert_eq!(loaded.flows[0].response.body_metadata().total_seen, 16);
+    let har = directory.path().join("capture.har");
+    proxyapi::session::export_har(&har, &loaded, None).unwrap();
+    let har: serde_json::Value = serde_json::from_slice(&std::fs::read(har).unwrap()).unwrap();
+    let content = &har["log"]["entries"][0]["response"]["content"];
+    assert_eq!(content["size"], 16);
+    assert_eq!(content["text"], "");
+    assert!(content["comment"].as_str().unwrap().contains("truncated"));
+    for h2 in [false, true] {
+        for (method, path, status) in [
+            ("HEAD", "/disk", http::StatusCode::OK),
+            ("GET", "/no-content", http::StatusCode::NO_CONTENT),
+        ] {
+            let url = format!("http://{upstream_addr}{path}");
+            if h2 {
+                let mut client = connect_h2(addr).await;
+                let response = client
+                    .send_request(
+                        Request::builder()
+                            .method(method)
+                            .uri(&url)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty());
+            } else {
+                let response = send_raw_request(
+                    addr,
+                    format!(
+                    "{method} {url} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+                ),
+                )
+                .await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {}", status.as_u16())),
+                    "{response}"
+                );
+                assert!(response.split_once("\r\n\r\n").unwrap().1.is_empty());
+            }
+            let ProxyEvent::RequestComplete {
+                request,
+                response,
+                body_file,
+                cancelled,
+                ..
+            } = recv_request_complete(&mut event_rx).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(response.status(), status);
+            assert!(!cancelled, "{method} {status} HTTP/2={h2}");
+            assert!(
+                !response.body_metadata().truncated,
+                "{method} {status} HTTP/2={h2}"
+            );
+            assert_eq!(response.body_metadata().total_seen, 0);
+            assert!(response.body().is_empty());
+            assert_eq!(
+                body_file
+                    .expect("complete bodyless capture")
+                    .metadata()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+    }
+    shutdown_tx.send(()).unwrap();
+    upstream_shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn h2_reset_before_origin_headers_completes_intercepted_request() {
     use proxyapi::{InterceptConfig, InterceptDecision};
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -1204,6 +1355,12 @@ async fn websocket_upstream_response(
 }
 
 async fn upstream_response(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    if req.uri().path() == "/no-content" {
+        return Ok(Response::builder()
+            .status(http::StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .unwrap());
+    }
     let path_query = req
         .uri()
         .path_and_query()

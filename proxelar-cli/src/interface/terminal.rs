@@ -204,6 +204,7 @@ mod tests {
             request: request.clone(),
             response: response.clone(),
             cancelled: false,
+            body_file: None,
         }) {
             TerminalOutput::Stdout(line) => {
                 assert!(line.contains("#7"));
@@ -298,6 +299,7 @@ mod tests {
             request: request.clone(),
             response,
             cancelled: false,
+            body_file: None,
         })
         .await
         .unwrap();

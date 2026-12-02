@@ -214,6 +214,7 @@ enum ClientStream {
 /// The proxy server.
 pub struct Proxy {
     config: ProxyConfig,
+    body_capture_directory: Option<PathBuf>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     upstream_proxy: Option<UpstreamProxyConfig>,
 }
@@ -223,9 +224,21 @@ impl Proxy {
     pub const fn new(config: ProxyConfig) -> Self {
         Self {
             config,
+            body_capture_directory: None,
             route_rules: None,
             upstream_proxy: None,
         }
+    }
+
+    /// Capture response bodies in anonymous files created in this directory.
+    ///
+    /// The built-in handler streams captures to disk with bounded buffers. Its
+    /// completion events contain empty response previews and complete file
+    /// handles; [`ProxyConfig::body_capture_limit`] bounds each captured file.
+    #[must_use]
+    pub fn with_body_capture_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.body_capture_directory = directory;
+        self
     }
 
     /// Attach declarative map-local, map-remote, redirect, mock, and header rules.
@@ -298,7 +311,8 @@ impl Proxy {
 
         if let ProxyMode::WireGuard { config } = &self.config.mode {
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                .with_body_capture_limit(self.config.body_capture_limit);
+                .with_body_capture_limit(self.config.body_capture_limit)
+                .with_body_capture_directory(self.body_capture_directory.clone());
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -360,7 +374,8 @@ impl Proxy {
                 unreachable!("HTTP/3 listener is reverse-only")
             };
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                .with_body_capture_limit(self.config.body_capture_limit);
+                .with_body_capture_limit(self.config.body_capture_limit)
+                .with_body_capture_directory(self.body_capture_directory.clone());
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -405,7 +420,8 @@ impl Proxy {
                     };
                     let context = HttpContext::new(ClientInfo::Ip(remote_addr));
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                        .with_body_capture_limit(self.config.body_capture_limit);
+                        .with_body_capture_limit(self.config.body_capture_limit)
+                        .with_body_capture_directory(self.body_capture_directory.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
@@ -473,7 +489,8 @@ impl Proxy {
                 }
                 Some(req) = recv_replay(&mut replay_rx) => {
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
-                        .with_body_capture_limit(self.config.body_capture_limit);
+                        .with_body_capture_limit(self.config.body_capture_limit)
+                        .with_body_capture_directory(self.body_capture_directory.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
