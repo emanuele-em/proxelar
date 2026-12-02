@@ -1,75 +1,75 @@
 name: Changelog Attribution
 
+# Contributors add [Unreleased] entries without a pull request reference.
+# After each merge this workflow credits every entry that still lacks one and
+# keeps the result in a single pull request, because main only accepts changes
+# through pull requests. Later merges update that pull request instead of
+# opening another, and an entry a failed run missed is picked up by the next.
+
 on:
   push:
     branches: [main]
     paths: [CHANGELOG.md]
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
   actions: write
 
+concurrency:
+  group: changelog-attribution
+  cancel-in-progress: true
+
 jobs:
-  add-pr-ref:
+  attribute:
     runs-on: ubuntu-latest
     if: github.actor != 'github-actions[bot]'
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          # git blame needs the history of CHANGELOG.md.
+          fetch-depth: 0
 
-      - name: Get PR info for this commit
-        id: pr
+      - name: Credit changelog entries
+        id: credit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          PR_JSON=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" --jq '.[0] // empty' 2>/dev/null || true)
-          if [ -z "$PR_JSON" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          set +e
+          python3 .github/scripts/attribute_changelog.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --summary "$RUNNER_TEMP/credited.md"
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            exit "$status"
           fi
+          echo "untraced=$([ "$status" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           {
-            echo "skip=false"
-            echo "number=$(echo "$PR_JSON" | jq -r '.number')"
-            echo "author=$(echo "$PR_JSON" | jq -r '.user.login')"
-            echo "url=$(echo "$PR_JSON" | jq -r '.html_url')"
+            echo "credited<<CREDITED"
+            cat "$RUNNER_TEMP/credited.md"
+            echo "CREDITED"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Add PR reference to changelog entries
-        if: steps.pr.outputs.skip != 'true'
-        env:
-          PR_NUMBER: ${{ steps.pr.outputs.number }}
-          PR_AUTHOR: ${{ steps.pr.outputs.author }}
-          PR_URL: ${{ steps.pr.outputs.url }}
-        run: |
-          # Attribute only entries introduced by this merge, not older pending entries.
-          git diff --unified=0 "${GITHUB_SHA}^1" "$GITHUB_SHA" -- CHANGELOG.md \
-            | sed -n 's/^+\(- .*\)/\1/p' > added-changelog-entries.txt
-          awk -v pr_num="$PR_NUMBER" -v pr_url="$PR_URL" -v pr_author="$PR_AUTHOR" '
-            FILENAME == ARGV[1] { added[$0] = 1; next }
-            /^## \[Unreleased\]/ { in_unreleased=1 }
-            /^## \[/ && !/\[Unreleased\]/ { in_unreleased=0 }
-            in_unreleased && ($0 in added) && /^- / && !/\(#[0-9]/ && !/\[#[0-9]/ {
-              sub(/[[:space:]]*$/, "")
-              $0 = $0 " ([#" pr_num "](" pr_url ") by @" pr_author ")"
-            }
-            { print }
-          ' added-changelog-entries.txt CHANGELOG.md > CHANGELOG.tmp && mv CHANGELOG.tmp CHANGELOG.md
-
-      - name: Open attribution pull request
+      - name: Open or update the attribution pull request
         id: attribution
-        if: steps.pr.outputs.skip != 'true'
-        uses: peter-evans/create-pull-request@v8.1.3
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           add-paths: CHANGELOG.md
           base: main
-          branch: automation/changelog-${{ steps.pr.outputs.number }}
-          commit-message: "docs: attribute changelog entries to #${{ steps.pr.outputs.number }}"
-          title: "docs: attribute changelog entries to #${{ steps.pr.outputs.number }}"
+          branch: automation/changelog-attribution
+          # Close the pull request when main needs no more attribution.
+          delete-branch: true
+          commit-message: "docs: attribute changelog entries"
+          title: "docs: attribute changelog entries"
           body: |
-            Add attribution for changelog entries introduced by #${{ steps.pr.outputs.number }}.
+            Credit the `[Unreleased]` changelog entries that have no pull request reference yet.
+
+            ${{ steps.credit.outputs.credited }}
+
+            This pull request is updated after every merge that changes `CHANGELOG.md`.
 
             ## Changelog
             - [x] Updated the existing entries under `[Unreleased]`.
@@ -82,5 +82,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ATTRIBUTION_BRANCH: ${{ steps.attribution.outputs.pull-request-branch }}
-        # workflow_dispatch runs automatically for GITHUB_TOKEN-created changes.
+        # Changes pushed with GITHUB_TOKEN do not start workflows on their own.
         run: gh workflow run autofix.yml --ref "$ATTRIBUTION_BRANCH"
+
+      - name: Report entries without a pull request
+        if: steps.credit.outputs.untraced == 'true'
+        run: |
+          echo "Some [Unreleased] entries could not be traced to a merged pull request; see the warnings above." >&2
+          exit 1

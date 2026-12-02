@@ -22,8 +22,101 @@ env:
   RELEASE_TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || github.ref_name }}
 
 jobs:
+  preflight:
+    name: Check release
+    runs-on: ubuntu-latest
+    permissions:
+      checks: read
+      contents: read
+    outputs:
+      notes: ${{ steps.release-notes.outputs.content }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          # The CI check below needs origin/main.
+          fetch-depth: 0
+
+      - name: Check crate versions match the tag
+        if: github.event_name != 'pull_request'
+        env:
+          # Any toolchain can read the manifests; skip installing the pinned one.
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          version="${RELEASE_TAG#v}"
+          mismatched="$(
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg version "$version" \
+                '.packages[] | select(.version != $version) | "\(.name) \(.version)"'
+          )"
+          if [[ -n "$mismatched" ]]; then
+            echo "::error::$RELEASE_TAG needs every crate at version $version. These are not:"
+            echo "$mismatched"
+            exit 1
+          fi
+
+      - name: Read release notes from changelog
+        id: release-notes
+        if: github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          notes="$(
+            awk -v heading="## [$version]" '
+              index($0, heading) == 1 { in_release = 1; next }
+              in_release && /^## \[/ { exit }
+              in_release { print }
+            ' CHANGELOG.md
+          )"
+          if [[ -z "${notes//[[:space:]]/}" ]]; then
+            echo "::error::No CHANGELOG.md section found for $RELEASE_TAG"
+            exit 1
+          fi
+          {
+            echo "content<<RELEASE_NOTES"
+            printf '%s\n' "$notes"
+            echo "RELEASE_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check CI passed on the release commit
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$RELEASE_TAG points to $sha, which is not on main. Tag a commit on main."
+            exit 1
+          fi
+          # A tag pushed right after its commit can arrive while CI still runs.
+          deadline=$((SECONDS + 3600))
+          while :; do
+            state="$(
+              gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=Required%20checks" \
+                --jq 'if (.check_runs | length) == 0 then "missing"
+                      else .check_runs | sort_by(.started_at) | last | "\(.status) \(.conclusion)" end'
+            )"
+            case "$state" in
+              "completed success")
+                echo "CI passed on $sha."
+                break
+                ;;
+              completed\ *)
+                echo "::error::CI on $sha finished as ${state#completed }. Fix or re-run it, then run this workflow again with tag=$RELEASE_TAG."
+                exit 1
+                ;;
+            esac
+            if (( SECONDS > deadline )); then
+              echo "::error::CI on $sha did not finish within 60 minutes (last state: $state)."
+              exit 1
+            fi
+            echo "CI on $sha: $state. Checking again in a minute."
+            sleep 60
+          done
+
   build:
     name: Build (${{ matrix.target }})
+    needs: preflight
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -47,16 +140,16 @@ jobs:
             runner: windows-latest
             archive: zip
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.PROXELAR_RUST_VERSION }}
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -94,7 +187,7 @@ jobs:
           Compress-Archive -Path "target/${{ matrix.target }}/release/proxelar.exe" -DestinationPath "proxelar-${env:RELEASE_TAG}-${{ matrix.target }}.zip"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proxelar-${{ matrix.target }}
           path: proxelar-${{ env.RELEASE_TAG }}-${{ matrix.target }}.*
@@ -102,7 +195,9 @@ jobs:
   release:
     name: Create release
     if: github.event_name != 'pull_request'
-    needs: [build]
+    # crates.io goes first: its versions can never be replaced, while a
+    # failed GitHub Release can be retried from the same tag.
+    needs: [preflight, publish]
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -110,40 +205,18 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           fetch-depth: 0
 
-      - name: Read release notes from changelog
-        id: release-notes
-        shell: bash
-        run: |
-          version="${RELEASE_TAG#v}"
-          notes="$(
-            awk -v heading="## [$version]" '
-              index($0, heading) == 1 { in_release = 1; next }
-              in_release && /^## \[/ { exit }
-              in_release { print }
-            ' CHANGELOG.md
-          )"
-          if [[ -z "${notes//[[:space:]]/}" ]]; then
-            echo "No CHANGELOG.md section found for $RELEASE_TAG" >&2
-            exit 1
-          fi
-          {
-            echo "content<<RELEASE_NOTES"
-            printf '%s\n' "$notes"
-            echo "RELEASE_NOTES"
-          } >> "$GITHUB_OUTPUT"
-
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@v0
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           path: .
           format: spdx-json
@@ -156,15 +229,15 @@ jobs:
         run: sha256sum -- * > SHA256SUMS
 
       - name: Attest release artifacts
-        uses: actions/attest@v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: artifacts/*
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          body: ${{ steps.release-notes.outputs.content }}
+          body: ${{ needs.preflight.outputs.notes }}
           files: artifacts/*
           prerelease: ${{ contains(inputs.tag || github.ref_name, '-') }}
         env:
@@ -172,37 +245,49 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: release
+    if: github.event_name != 'pull_request'
+    needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Trusted publishing: crates.io trusts this workflow's OIDC token.
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.PROXELAR_RUST_VERSION }}
 
-      - name: Publish proxyapi_models
-        run: cargo publish -p proxyapi_models --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Authenticate with crates.io
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      - name: Wait for crates.io index
-        run: sleep 30
-
-      - name: Publish proxelar-proto
-        run: cargo publish -p proxelar-proto --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
-      - name: Wait for crates.io index
-        run: sleep 30
-
-      - name: Publish proxyapi
-        run: cargo publish -p proxyapi --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-
-      - name: Wait for crates.io index
-        run: sleep 30
-
-      - name: Publish proxelar
-        run: cargo publish -p proxelar --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          # Skip crates a previous attempt already published, so a retry
+          # publishes only what is missing.
+          skip=()
+          for crate in proxyapi_models proxelar-proto proxyapi proxelar; do
+            # Sparse index path for names of four or more characters.
+            index="https://index.crates.io/${crate:0:2}/${crate:2:2}/$crate"
+            if curl -fsS "$index" | jq -e --arg version "$version" 'select(.vers == $version)' > /dev/null; then
+              echo "$crate $version is already on crates.io."
+              skip+=(--exclude "$crate")
+            fi
+          done
+          if (( ${#skip[@]} == 8 )); then
+            echo "Every crate is already published."
+            exit 0
+          fi
+          # Publishes in dependency order and waits for each crate to reach
+          # the index before publishing the crates that depend on it.
+          cargo publish --workspace --locked "${skip[@]}"
 
   homebrew:
     name: Bump Homebrew formula
@@ -210,7 +295,7 @@ jobs:
     runs-on: ubuntu-latest
     if: "!contains(inputs.tag || github.ref_name, '-')"
     steps:
-      - uses: mislav/bump-homebrew-formula-action@v4.2
+      - uses: mislav/bump-homebrew-formula-action@f865c8b0dbebd6e263cc06782a0e974c61cf12d2 # v4.2
         with:
           tag-name: ${{ env.RELEASE_TAG }}
           formula-name: proxelar
