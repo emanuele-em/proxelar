@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_core::Stream;
-use futures_util::StreamExt as _;
+use futures_util::{stream::FuturesUnordered, StreamExt as _};
 use http::{Method, StatusCode, Version};
 use tokio::io::{
     split, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf,
@@ -492,12 +492,31 @@ fn prepare_response_framing(
     }
 }
 
+/// Why a message body could not be written in full.
+#[derive(Debug)]
+enum BodyWriteError {
+    /// The body stream failed or did not match its framing, so the peer can
+    /// never receive a complete message.
+    Body(ProtocolError),
+    /// Writing to the peer failed. The peer may still have sent a response
+    /// before it stopped reading, such as an early `413` before closing.
+    Io(ProtocolError),
+}
+
+impl From<BodyWriteError> for ProtocolError {
+    fn from(error: BodyWriteError) -> Self {
+        match error {
+            BodyWriteError::Body(error) | BodyWriteError::Io(error) => error,
+        }
+    }
+}
+
 async fn write_body<W>(
     writer: &mut W,
     mut body: ProxyBody,
     framing: BodyFraming,
     write_timeout: Duration,
-) -> Result<(), ProtocolError>
+) -> Result<(), BodyWriteError>
 where
     W: AsyncWrite + Unpin,
 {
@@ -506,11 +525,20 @@ where
     }
     let mut encoder = BodyEncoder::new(framing);
     while let Some(frame) = body.next().await {
-        let encoded = encoder.encode(frame?).map_err(protocol_error)?;
-        write_bytes(writer, &encoded, write_timeout).await?;
+        let encoded = frame
+            .and_then(|frame| encoder.encode(frame).map_err(protocol_error))
+            .map_err(BodyWriteError::Body)?;
+        write_bytes(writer, &encoded, write_timeout)
+            .await
+            .map_err(BodyWriteError::Io)?;
     }
-    let terminal = encoder.finish().map_err(protocol_error)?;
-    write_bytes(writer, &terminal, write_timeout).await
+    let terminal = encoder
+        .finish()
+        .map_err(protocol_error)
+        .map_err(BodyWriteError::Body)?;
+    write_bytes(writer, &terminal, write_timeout)
+        .await
+        .map_err(BodyWriteError::Io)
 }
 
 struct BodyChannel {
@@ -743,10 +771,18 @@ async fn run_client(
                 Box::pin(read_final_response_head(&mut reader, &mut buffer, config));
             tokio::select! {
                 result = read_head.as_mut() => result,
-                result = write_request.as_mut() => {
-                    write_result = Some(result);
-                    read_head.await
-                }
+                result = write_request.as_mut() => match result {
+                    // A failed request body cannot complete the origin's
+                    // request. Waiting for its response would hold the
+                    // connection until the read timeout.
+                    Err(BodyWriteError::Body(error)) => Err(error),
+                    // After a failed write the origin may still have answered,
+                    // e.g. with an early 413 before it closed. Read it.
+                    result => {
+                        write_result = Some(result.map_err(ProtocolError::from));
+                        read_head.await
+                    }
+                },
             }
         };
         let (informational, head, semantics) = match parsed {
@@ -816,7 +852,7 @@ async fn run_client(
                     result
                 }
                 result = write_request.as_mut() => {
-                    write_result = Some(result);
+                    write_result = Some(result.map_err(ProtocolError::from));
                     read_body.as_mut().await
                 }
             }
@@ -824,7 +860,7 @@ async fn run_client(
         drop(read_body);
         drop(body_tx);
         if finish_request_after_response {
-            write_result = Some(write_request.as_mut().await);
+            write_result = Some(write_request.as_mut().await.map_err(ProtocolError::from));
         }
         drop(write_request);
         drop(reader);
@@ -866,12 +902,14 @@ async fn write_request_body<I>(
     body: ProxyBody,
     framing: BodyFraming,
     config: ConnectionConfig,
-) -> Result<(), ProtocolError>
+) -> Result<(), BodyWriteError>
 where
     I: AsyncWrite + Unpin,
 {
     write_body(io, body, framing, config.write_timeout).await?;
-    flush(io, config.write_timeout).await
+    flush(io, config.write_timeout)
+        .await
+        .map_err(BodyWriteError::Io)
 }
 
 fn prepare_request_framing(request: &mut ProxyRequest) -> Result<BodyFraming, ProtocolError> {
@@ -1141,7 +1179,6 @@ const MAX_CONNECTIONS_PER_KEY: usize = 5;
 
 struct PoolEntry {
     clients: Vec<Http1Client>,
-    next: usize,
     connect_lock: Arc<Mutex<()>>,
 }
 
@@ -1149,7 +1186,6 @@ impl Default for PoolEntry {
     fn default() -> Self {
         Self {
             clients: Vec::new(),
-            next: 0,
             connect_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -1163,7 +1199,7 @@ struct ClientReservation {
 
 enum PoolChoice {
     Reserved(ClientReservation),
-    Wait(Http1Client),
+    Wait(Vec<Http1Client>),
     Connect(Arc<Mutex<()>>),
 }
 
@@ -1201,8 +1237,30 @@ where
                     let outcome = client.send_reserved(request, reservation.permit).await;
                     (client, outcome, reservation.reused)
                 }
-                PoolChoice::Wait(client) => {
-                    let outcome = client.send_request_recoverable(request).await;
+                PoolChoice::Wait(clients) => {
+                    // A slow response must not pin a queued request to its
+                    // connection while another becomes idle. Wait on the
+                    // bounded per-origin set: semaphore queues wake only the
+                    // next waiter, rather than broadcasting to every request.
+                    let mut available: FuturesUnordered<_> = clients
+                        .into_iter()
+                        .map(|client| async move {
+                            let permit = Arc::clone(&client.availability).acquire_owned().await;
+                            (client, permit)
+                        })
+                        .collect();
+                    let Some((client, permit)) = available.next().await else {
+                        continue;
+                    };
+                    // Cancel the other reservations before sending. Dropping
+                    // this request also removes all its semaphore waiters and
+                    // returns any permit already assigned by a concurrent wake.
+                    drop(available);
+                    let Ok(permit) = permit else {
+                        self.remove_if_current(&key, &client).await;
+                        continue;
+                    };
+                    let outcome = client.send_reserved(request, permit).await;
                     (client, outcome, true)
                 }
                 PoolChoice::Connect(_) => unreachable!("acquire resolves connection choices"),
@@ -1316,7 +1374,5 @@ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
     if entry.clients.len() < MAX_CONNECTIONS_PER_KEY {
         return PoolChoice::Connect(Arc::clone(&entry.connect_lock));
     }
-    let client = entry.clients[entry.next % entry.clients.len()].clone();
-    entry.next = entry.next.wrapping_add(1);
-    PoolChoice::Wait(client)
+    PoolChoice::Wait(entry.clients.clone())
 }

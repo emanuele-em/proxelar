@@ -13,6 +13,9 @@
 - **Interception callbacks in the Rust API:** `InterceptConfig::with_handler` decides intercepted requests with an async Rust callback, awaited in the request task, instead of a UI answering `RequestIntercepted` events. The callback can forward, edit, block or answer each request. If the client cancels, the callback's future is dropped.
 - **Answer intercepted requests in the Rust API:** besides forwarding, editing or blocking a request, an interception decision can now answer it with your own response. `InterceptDecision::Respond` sends a status, ordered headers and a body. `InterceptDecision::RespondStream` streams the body, for example a saved file, to the client as it reads it instead of loading it into memory.
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon). ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
+- **Status classes in filters:** the TUI, web GUI and API filters accept `status:2xx`, `status:4xx` and the other status classes, so `status:4xx | status:5xx` selects every error response without listing codes. `status:404` and other values still match as before.
+- **Filters for flows stored without bodies:** in the Rust API, `FlowFilter::parse_http_metadata` accepts only terms that read the method, URL, protocol, status, headers, and body length, and rejects free text, `body:`, `time:` and `duration:` terms. An application that keeps flows without their bodies can then not select one for the wrong reason, such as `!body:token` matching every empty body.
+- **URL prefixes in filters:** `url_prefix:https://api.test/v1/` selects flows whose full URL starts with that text, case included, the way the `url_prefix` of routing rules matches. Unlike `url:`, it does not match a URL that only mentions the text later, such as in its query.
 
 ### Bug fixes
 
@@ -23,6 +26,10 @@
 - Fixed responses recorded as complete when the client stopped reading them partway: their body is now marked truncated and the exchange as cancelled.
 - Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away. ([#230](https://github.com/emanuele-em/proxelar/pull/230) by @pirate)
 - Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
+- Fixed `204 No Content` responses that carry `Content-Length: 0`, which some servers send, failing with `502 Bad Gateway`. Proxelar now forwards them without that field. A `204` with a nonzero `Content-Length` or with `Transfer-Encoding` is still rejected.
+- Fixed Linux queueing several megabytes of unsent response data in memory for each slow client: once 512 KiB is waiting to be sent to a client, the proxy waits for that client before writing more, and streamed responses are read from upstream only as fast as the client takes them.
+- Fixed a client whose upload broke off part way waiting up to 30 seconds for its `502`, while the origin kept waiting for the rest of the upload: the proxy now answers right away and closes the upstream HTTP/1 connection.
+- Fixed HTTP/1 requests waiting behind a slow download: when all five connections to a server are busy, a queued request now uses the first connection that frees up instead of waiting for one particular connection.
 
 ### Dependencies
 
