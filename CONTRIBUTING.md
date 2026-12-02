@@ -33,12 +33,16 @@ If you have [`just`](https://github.com/casey/just) installed (`brew install jus
 4. Run the relevant checks from the testing section below
 5. Submit a pull request
 
-Add user-visible changes to `CHANGELOG.md` under `[Unreleased]`. After a merge,
-CI opens a separate pull request adding the original PR reference and author to
-the new entries; it does not push directly to protected `main`. Merge that
-attribution PR before preparing the release notes. The automation explicitly
-dispatches CI for its branch; GitHub may also show an approval prompt for the
-ordinary PR-triggered workflows.
+Add user-visible changes to `CHANGELOG.md` under `[Unreleased]`, without a PR
+reference or your name. After each merge that changes `CHANGELOG.md`, CI credits
+every `[Unreleased]` entry that has no reference yet with its PR and author. It
+keeps these credits in a single pull request, "docs: attribute changelog
+entries", which later merges update instead of opening another; it does not
+push directly to protected `main`. An entry is credited to the PR that last
+changed its line. The automation explicitly dispatches CI for its branch; GitHub
+may also show an approval prompt for the ordinary PR-triggered workflows. If the
+run cannot trace an entry to a merged PR, it fails and lists that entry, and
+running the "Changelog Attribution" workflow by hand retries every entry.
 
 ## Testing
 
@@ -147,6 +151,32 @@ xh --proxy http:http://127.0.0.1:8080 GET http://127.0.0.1:8080
 
 If you're unsure about a change, feel free to [open an issue](https://github.com/emanuele-em/proxelar/issues) first to discuss it.
 
+## Cutting a release
+
+1. Merge the open "docs: attribute changelog entries" pull request, if any, so
+   every entry carries its credit.
+2. In a pull request, set `version` to `X.Y.Z` in the four crate manifests and
+   in the internal dependency requirements between them, and run `cargo build`
+   to update `Cargo.lock`. In `CHANGELOG.md`, rename `## [Unreleased]` to
+   `## [X.Y.Z] - YYYY-MM-DD` and add an empty `## [Unreleased]` above it.
+3. After it merges, tag that commit on `main` and push the tag:
+   `git tag vX.Y.Z <commit> && git push origin vX.Y.Z`.
+
+The tag triggers `.github/workflows/release.yml`. Before building anything, it
+checks that every crate is at the tag's version, that `CHANGELOG.md` has a
+section for it, and that the tagged commit is on `main` with a passing
+"Required checks" CI job; it waits up to an hour for CI that is still running.
+It then builds the binaries, publishes the crates to crates.io, creates the
+GitHub Release with the changelog section as its notes, and finally opens the
+Homebrew pull request and publishes the container image. A tag with a `-`, such
+as `v0.8.0-rc.1`, is a prerelease: it skips Homebrew and the `latest` image tag.
+
+Publishing uses crates.io
+[trusted publishing](https://crates.io/docs/trusted-publishing), so no registry
+token is stored in the repository. Each of the four crates must list this
+repository and the `release.yml` workflow as a trusted publisher in its
+crates.io settings.
+
 ## Release recovery
 
 Release tags trigger `.github/workflows/release.yml`. If a build fails before
@@ -156,8 +186,10 @@ tag. The workflow checks out that tag for builds, release notes, crates, and the
 container; the tag does not need to move. Pull requests changing the release
 workflow build the platform artifacts without publishing them.
 
-If publication has already started, inspect the completed jobs before retrying;
-crates.io versions cannot be published twice.
+If publication has already started, the same command is safe to run again: the
+publish job skips crates whose version is already on crates.io and publishes only
+the rest. A published crates.io version can never be replaced, so a crate
+released with a problem needs a new version.
 
 To retry only a container release after a Dockerfile or build-tool fix, run
 `gh workflow run container.yml --ref main -f tag=vX.Y.Z`. This uses the workflow's
