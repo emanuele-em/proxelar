@@ -4,6 +4,8 @@
 //! `type:json`, `body:error`, `header:x-trace`, and mitmproxy-style aliases
 //! such as `~d`, `~m`, `~s`, `~t`, and `~b`. Combine terms with `&`, `|`,
 //! `!`, and parentheses. Adjacent terms imply AND.
+//! `url_prefix:https://host/path` matches a literal, case-sensitive prefix of
+//! the absolute request URL, preserving the same prefix semantics as routing rules.
 
 use std::fmt;
 
@@ -41,6 +43,7 @@ enum Field {
     Host,
     Path,
     Url,
+    UrlPrefix,
     Status,
     ContentType,
     Size,
@@ -159,6 +162,7 @@ impl Expression {
                     | Field::Host
                     | Field::Path
                     | Field::Url
+                    | Field::UrlPrefix
                     | Field::Status
                     | Field::ContentType
                     | Field::Size
@@ -168,7 +172,7 @@ impl Expression {
                 ..
             }) => Ok(()),
             Self::Term(term) => Err(FilterParseError::new(format!(
-                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, status, type, size, header, request_header, or response_header",
+                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, url_prefix, status, type, size, header, request_header, or response_header",
                 term.field
             ))),
         }
@@ -278,6 +282,11 @@ impl Term {
             Field::Host => contains(request.uri().host().unwrap_or("")),
             Field::Path => contains(request.uri().path()),
             Field::Url => contains(&request.uri().to_string()),
+            Field::UrlPrefix => {
+                request.uri().scheme().is_some()
+                    && request.uri().authority().is_some()
+                    && request.uri().to_string().starts_with(&self.needle)
+            }
             Field::Status => {
                 response.is_some_and(|response| {
                     // A class names the hundreds digit, unlike existing text
@@ -345,7 +354,7 @@ impl Term {
             )),
             Field::Body | Field::RequestBody | Field::ResponseBody => payload_matches(),
             Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Method => false,
-            Field::Duration => false,
+            Field::Duration | Field::UrlPrefix => false,
         }
     }
 
@@ -397,7 +406,11 @@ impl Term {
             }),
             Field::Size => contains(&format_size(answers.len())),
             Field::Body | Field::RequestBody | Field::ResponseBody => contains(&answers),
-            Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Duration => false,
+            Field::Header
+            | Field::RequestHeader
+            | Field::ResponseHeader
+            | Field::Duration
+            | Field::UrlPrefix => false,
         }
     }
 
@@ -429,7 +442,11 @@ impl Term {
             }
             Field::RequestBody => bytes_contain(&exchange.request, &self.needle),
             Field::ResponseBody => bytes_contain(&exchange.response, &self.needle),
-            Field::Header | Field::RequestHeader | Field::ResponseHeader | Field::Duration => false,
+            Field::Header
+            | Field::RequestHeader
+            | Field::ResponseHeader
+            | Field::Duration
+            | Field::UrlPrefix => false,
         }
     }
 }
@@ -608,7 +625,13 @@ impl Parser {
         }
         Ok(Term {
             field,
-            needle: value.to_ascii_lowercase(),
+            // A URL path can be case-sensitive. Match the literal prefix just
+            // as RouteRules does instead of normalizing it like text searches.
+            needle: if field == Field::UrlPrefix {
+                value.to_owned()
+            } else {
+                value.to_ascii_lowercase()
+            },
         })
     }
 }
@@ -621,6 +644,7 @@ fn parse_field(name: &str) -> Option<Field> {
         "host" | "domain" => Some(Field::Host),
         "path" => Some(Field::Path),
         "url" | "uri" => Some(Field::Url),
+        "url_prefix" => Some(Field::UrlPrefix),
         "status" | "status-code" | "status_code" => Some(Field::Status),
         "type" | "content-type" | "content_type" => Some(Field::ContentType),
         "size" => Some(Field::Size),
@@ -779,6 +803,43 @@ mod tests {
                 parsed.matches(&request, Some(&response), false),
                 "filter should match: {filter}"
             );
+        }
+    }
+
+    #[test]
+    fn url_prefix_matches_the_absolute_url_without_lowercasing_paths() {
+        let (base_request, _) = exchange();
+        let prefix = "https://github.com/ArchiveBox/ArchiveBox/releases/";
+        let filter = FlowFilter::parse_http_metadata(&format!("url_prefix:{prefix}")).unwrap();
+        for (url, expected) in [
+            ("https://github.com/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", true),
+            ("https://github.com/archivebox/ArchiveBox/releases/tag/v0.9.0", false),
+            ("https://github.com/ArchiveBox/ArchiveBox/releases-notes/", false),
+            ("https://github.com/Other/ArchiveBox/releases/", false),
+            ("https://news.ycombinator.com/?next=https://github.com/ArchiveBox/ArchiveBox/releases/", false),
+            ("https://github.com.unrelated.test/ArchiveBox/ArchiveBox/releases/", false),
+            ("/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", false),
+        ] {
+            let request = ProxiedRequest::new(
+                Method::GET, url.parse().unwrap(), Version::HTTP_11,
+                base_request.headers().clone(), Bytes::new(), base_request.time(),
+            );
+            assert_eq!(filter.matches(&request, None, false), expected, "{url}");
+        }
+        // RouteRules accepts partial literal prefixes, including a scheme.
+        assert!(FlowFilter::parse_http_metadata("url_prefix:https://")
+            .unwrap()
+            .matches(&base_request, None, false));
+        assert!(!FlowFilter::parse_http_metadata("url_prefix:not-a-url")
+            .unwrap()
+            .matches(&base_request, None, false));
+        for invalid in [
+            "url_prefix:",
+            "url_prefix:\"\"",
+            "url_prefix:\"unterminated",
+            "url_prefix:https:// &",
+        ] {
+            assert!(FlowFilter::parse(invalid).is_err(), "{invalid}");
         }
     }
 

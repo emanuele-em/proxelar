@@ -9,6 +9,8 @@
 
 ### New features
 
+- Match literal, case-sensitive absolute URL prefixes with `url_prefix:` in flow filters.
+
 - `FlowFilter::parse_http_metadata` validates filters for applications retaining HTTP methods, URLs, statuses, headers, and body lengths, rejecting expressions that require bodies or live timing data.
 
 - HTTP flow filters accept status classes such as `status:2xx` and `status:4xx | status:5xx` alongside existing status terms.
