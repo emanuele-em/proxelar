@@ -190,6 +190,7 @@ impl Listener {
         match self {
             Self::Tcp(listener) => {
                 let (stream, address) = listener.accept().await?;
+                disable_nagle(&stream);
                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
             }
             #[cfg(unix)]
@@ -725,6 +726,12 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
     }
 }
 
+/// Connections the kernel may queue on a proxy listener before they are
+/// accepted. Clients often reconnect together after a proxy restart, and
+/// Tokio's default backlog of 128 makes the rest of such a burst wait for SYN
+/// retransmissions. The kernel caps this at its own limit (`somaxconn`).
+const TCP_LISTEN_BACKLOG: u32 = 4096;
+
 fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = if addr.is_ipv4() {
         TcpSocket::new_v4()?
@@ -736,14 +743,28 @@ fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
     #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
-    // Clients can reconnect together after a proxy restart. The platform
-    // listener default of 128 drops such bursts before we can accept them.
-    socket.listen(4096)
+    socket.listen(TCP_LISTEN_BACKLOG)
+}
+
+/// Turn off Nagle's algorithm on a proxied TCP socket.
+///
+/// The proxy writes heads, body chunks and tunnel handshakes as separate
+/// writes; with Nagle on, a small write that is already ready waits for the
+/// acknowledgment of the previous one. This is a latency setting only, so a
+/// failure is logged and the connection is still served.
+pub(super) fn disable_nagle(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!("Failed to disable Nagle's algorithm: {error}");
+    }
 }
 
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
-        Some(listener) => listener.accept().await,
+        Some(listener) => {
+            let (stream, address) = listener.accept().await?;
+            disable_nagle(&stream);
+            Ok((stream, address))
+        }
         None => std::future::pending().await,
     }
 }
@@ -820,6 +841,26 @@ mod tests {
         for client in clients {
             let (_, peer) = listener.accept().await.unwrap();
             assert_eq!(peer, client.local_addr().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_sockets_disable_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
+        assert!(accepted.nodelay().unwrap());
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = Listener::Tcp(listener).accept().await.unwrap();
+        match accepted {
+            ClientStream::Tcp(stream) => assert!(stream.nodelay().unwrap()),
+            #[cfg(unix)]
+            ClientStream::Unix(_) => panic!("expected TCP socket"),
         }
     }
 

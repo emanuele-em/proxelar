@@ -558,6 +558,7 @@ mod tests {
                 Bytes::new(),
                 200,
             )),
+            cancelled: false,
         });
         state.select_first();
 

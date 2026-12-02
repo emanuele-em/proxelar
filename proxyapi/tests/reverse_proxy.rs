@@ -815,6 +815,7 @@ async fn reverse_proxy_intercept_drop_emits_request_complete() {
             id: complete_id,
             request,
             response,
+            ..
         } => {
             assert_eq!(complete_id, id);
             assert_eq!(request.uri().path(), "/blocked");

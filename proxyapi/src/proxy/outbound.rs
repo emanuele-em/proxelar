@@ -115,6 +115,7 @@ impl Service<Uri> for OutboundConnector {
             match connector {
                 Self::Direct => {
                     let stream = TcpStream::connect(authority.as_str()).await?;
+                    super::disable_nagle(&stream);
                     Ok(Rewind::new(stream))
                 }
                 Self::Http(proxy) => connect_http_proxy(proxy, authority).await,
@@ -133,6 +134,7 @@ async fn connect_http_proxy(
         .authority()
         .ok_or_else(|| invalid_input("HTTP proxy has no authority"))?;
     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
+    super::disable_nagle(&stream);
     let mut request = format!(
         "CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\nProxy-Connection: keep-alive\r\n"
     );
@@ -197,6 +199,7 @@ async fn connect_socks5_proxy(
         .authority()
         .ok_or_else(|| invalid_input("SOCKS5 proxy has no authority"))?;
     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
+    super::disable_nagle(&stream);
     let authenticated = proxy.username.is_some();
     if authenticated {
         stream.write_all(&[5, 2, 0, 2]).await?;
@@ -439,10 +442,11 @@ mod tests {
         });
         let mut direct = OutboundConnector::new(None);
         poll_fn(|context| direct.poll_ready(context)).await.unwrap();
-        direct
+        let direct_stream = direct
             .call(format!("http://{direct_address}/").parse().unwrap())
             .await
             .unwrap();
+        assert!(direct_stream.get_ref().nodelay().unwrap());
         direct_server.await.unwrap();
 
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -475,6 +479,7 @@ mod tests {
             .call("http://example.test/".parse().unwrap())
             .await
             .unwrap();
+        assert!(tunneled.get_ref().nodelay().unwrap());
         let mut prefetched = [0_u8; 10];
         tunneled.read_exact(&mut prefetched).await.unwrap();
         assert_eq!(&prefetched, b"prefetched");
@@ -517,10 +522,11 @@ mod tests {
         let mut socks = OutboundConnector::new(Some(&socks_config));
         assert!(matches!(socks, OutboundConnector::Socks5(_)));
         poll_fn(|context| socks.poll_ready(context)).await.unwrap();
-        socks
+        let socks_stream = socks
             .call("http://example.test/".parse().unwrap())
             .await
             .unwrap();
+        assert!(socks_stream.get_ref().nodelay().unwrap());
         socks_server.await.unwrap();
 
         let authenticated_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1307,6 +1307,7 @@ mod tests {
                 Bytes::new(),
                 2,
             )),
+            cancelled: false,
         };
         let json = serde_json::to_value(&complete).unwrap();
         let complete_event = json.get("RequestComplete").unwrap();
