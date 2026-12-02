@@ -30,7 +30,7 @@
 - Fixed Linux queueing several megabytes of unsent response data in memory for each slow client: once 512 KiB is waiting to be sent to a client, the proxy waits for that client before writing more, and streamed responses are read from upstream only as fast as the client takes them.
 - Fixed a client whose upload broke off part way waiting up to 30 seconds for its `502`, while the origin kept waiting for the rest of the upload: the proxy now answers right away and closes the upstream HTTP/1 connection.
 - Fixed HTTP/1 requests waiting behind a slow download: when all five connections to a server are busy, a queued request now uses the first connection that frees up instead of waiting for one particular connection.
-- Fixed `--map-local` and `map_local` rules reading each file whole into memory before sending its first byte: files are now streamed to the client as it reads them, and `HEAD` responses carry the file's `Content-Length`.
+- Fixed `--map-local` and `map_local` rules reading each file whole into memory before sending its first byte: files are now streamed to the client as it reads them, and `HEAD` responses carry the file's `Content-Length`. ([#245](https://github.com/emanuele-em/proxelar/pull/245) by @pirate)
 
 ### Dependencies
 
@@ -44,7 +44,7 @@
 - **Cancelled exchanges in `ProxyEvent::RequestComplete`:** the variant has a new `cancelled` field. Use `..` in patterns and `cancelled: false` when you build the event. Serialized events without the field still load, and the field is left out when it is false. ([#229](https://github.com/emanuele-em/proxelar/pull/229) by @pirate)
 - **Response files in `ProxyEvent::RequestComplete`:** the variant has a new `body_file` field. Set it to `None` when you build the event. With disk capture, the event's in-memory response body is empty and marked truncated; read the complete bytes from `body_file`.
 - **New interception decisions:** `InterceptDecision` has new `Respond` and `RespondStream` variants, and it is now `#[non_exhaustive]`, so later decisions are not breaking changes. Add a wildcard arm where you match on it, and `RuleOutcome` from `RouteRules::apply`, which is now `#[non_exhaustive]` too.
-- **Streamed `map_local` files in `RouteRules::apply`:** files served by `map_local` are now returned as the new `RuleOutcome::RespondStream`, whose body is a `ProxyBody` read from the file. Handle the new variant where you match on `RuleOutcome`.
+- **Streamed `map_local` files in `RouteRules::apply`:** files served by `map_local` are now returned as the new `RuleOutcome::RespondStream`, whose body is a `ProxyBody` read from the file. Handle the new variant where you match on `RuleOutcome`. ([#245](https://github.com/emanuele-em/proxelar/pull/245) by @pirate)
 
 ## [0.7.0] - 2026-11-18
 
