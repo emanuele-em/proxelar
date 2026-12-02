@@ -14,6 +14,7 @@
 ### Bug fixes
 
 - Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged.
+- Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin.
 
 ### Dependencies
 
