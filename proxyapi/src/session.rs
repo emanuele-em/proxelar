@@ -226,6 +226,7 @@ impl SessionRecorder {
                 id,
                 request,
                 response,
+                ..
             } => {
                 let flow = CapturedFlow {
                     id: *id,
@@ -424,6 +425,8 @@ pub fn session_events(session: &TrafficSession) -> Vec<ProxyEvent> {
             id: flow.id,
             request: Box::new(flow.request.clone()),
             response: Box::new(flow.response.clone()),
+            cancelled: false,
+            body_file: None,
         });
     let websocket_events = session.websockets.iter().flat_map(|connection| {
         let connected = std::iter::once(ProxyEvent::WebSocketConnected {
@@ -994,6 +997,8 @@ mod tests {
             id: captured.id,
             request: Box::new(captured.request.clone()),
             response: Box::new(captured.response.clone()),
+            cancelled: false,
+            body_file: None,
         });
         recorder.record(&ProxyEvent::WebSocketConnected {
             id: 8,
@@ -1125,6 +1130,8 @@ mod tests {
                 id: captured.id,
                 request: Box::new(captured.request.clone()),
                 response: Box::new(response),
+                cancelled: false,
+                body_file: None,
             });
         }
         recorder.record(&ProxyEvent::WebSocketConnected {
