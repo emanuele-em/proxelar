@@ -63,6 +63,7 @@ pub struct RuleHeader {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuleOutcome {
     Forward,
     Respond {

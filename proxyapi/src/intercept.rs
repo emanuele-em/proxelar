@@ -19,6 +19,10 @@ type InterceptHandler = dyn Fn(u64, ProxiedRequest) -> Pin<Box<dyn Future<Output
 type PendingMap = Mutex<HashMap<u64, oneshot::Sender<InterceptDecision>>>;
 
 /// The UI's decision for a paused request.
+///
+/// New decisions may be added in minor releases, so a `match` on it outside
+/// this crate needs a wildcard arm.
+#[non_exhaustive]
 pub enum InterceptDecision {
     /// Forward the request as captured (or as modified by the UI).
     Forward,
@@ -28,6 +32,33 @@ pub enum InterceptDecision {
         uri: String,
         headers: HeaderBlock,
         body: Bytes,
+    },
+    /// Answer the request without contacting the server, with a final status,
+    /// ordered headers and an in-memory body.
+    ///
+    /// A status outside `200..=999` is answered with `502 Bad Gateway`, as are
+    /// headers that cannot be represented. HTTP/1 framing (`Content-Length` or
+    /// chunked `Transfer-Encoding`) is set from the body; a `Content-Length`
+    /// you pass must match the body, since HTTP/2 sends it as given.
+    /// The completion event captures the whole body.
+    Respond {
+        status: u16,
+        headers: HeaderBlock,
+        body: Bytes,
+    },
+    /// Answer the request like [`Respond`](Self::Respond), streaming the body
+    /// to the client as it reads it, for example from a file.
+    ///
+    /// Give the body an exact length (`ProxyBody::with_exact_length`) to send
+    /// a `Content-Length`; otherwise HTTP/1.1 clients receive it chunked.
+    /// The stream is neither buffered nor copied into the capture, so the
+    /// completion event records the number of bytes sent (`total_seen`) with an
+    /// empty body marked truncated, and has no `body_file`. It is marked
+    /// `cancelled` if the client stops reading early.
+    RespondStream {
+        status: u16,
+        headers: HeaderBlock,
+        body: crate::ProxyBody,
     },
     /// Drop the request and return a synthetic response to the client.
     Block { status: u16, body: Bytes },

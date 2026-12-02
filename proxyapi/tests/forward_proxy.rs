@@ -194,6 +194,290 @@ async fn h2_reset_drops_pending_native_interception_io() {
     task.await.unwrap().unwrap();
 }
 
+async fn streamed_fixture(path: impl AsRef<std::path::Path>) -> proxyapi::ProxyBody {
+    let file = tokio::fs::File::open(path).await.unwrap();
+    let length = file.metadata().await.unwrap().len();
+    proxyapi::ProxyBody::new(futures_util::stream::try_unfold(
+        file,
+        |mut file| async move {
+            let mut bytes = vec![0; 8192];
+            let count = file.read(&mut bytes).await.map_err(|error| {
+                proxelar_proto::ProtocolError::new(proxelar_proto::ErrorKind::Io, error.to_string())
+            })?;
+            if count == 0 {
+                return Ok(None);
+            }
+            bytes.truncate(count);
+            Ok(Some((proxelar_proto::BodyFrame::Data(bytes.into()), file)))
+        },
+    ))
+    .with_exact_length(length)
+    .with_trailer_hint(false)
+}
+
+#[tokio::test]
+async fn intercepted_responses_preserve_headers_and_stream_files_without_recapture() {
+    use proxyapi::{InterceptConfig, InterceptDecision};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let spool = directory.path().join("spool");
+    std::fs::create_dir(&spool).unwrap();
+    let (events, mut receiver) = mpsc::channel(10);
+    let (replay_tx, replay_rx) = mpsc::channel(1);
+    let intercept = InterceptConfig::new();
+    intercept.set_enabled(true);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx: events,
+        ca_dir: directory.path().join("ca"),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept.clone()),
+        body_capture_limit: None,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: Some(replay_rx),
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(
+        Proxy::new(config)
+            .with_body_capture_directory(Some(spool.clone()))
+            .start(async {
+                shutdown_rx.await.ok();
+            }),
+    );
+    wait_for_tcp(addr).await.unwrap();
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock");
+    let original = std::fs::read(fixture).unwrap();
+    for streamed in [false, true] {
+        for status in [201, 42, 103] {
+            let client = tokio::spawn(send_raw_request(addr, format!("GET http://{origin_addr}/saved HTTP/1.1\r\nHost: {origin_addr}\r\nConnection: close\r\n\r\n")));
+            let ProxyEvent::RequestIntercepted { id, .. } =
+                tokio::time::timeout(EVENT_TIMEOUT, receiver.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected interception");
+            };
+            let mut headers = proxyapi_models::HeaderBlock::new();
+            headers.add("Content-Type", "text/plain").unwrap();
+            headers.add("X-Order", "first").unwrap();
+            headers.add("Set-Cookie", "a=1").unwrap();
+            headers.add("X-Order", "last").unwrap();
+            headers.add("Set-Cookie", "b=2").unwrap();
+            let decision = if streamed {
+                InterceptDecision::RespondStream {
+                    status,
+                    headers,
+                    body: streamed_fixture(fixture).await,
+                }
+            } else {
+                InterceptDecision::Respond {
+                    status,
+                    headers,
+                    body: Bytes::copy_from_slice(&original),
+                }
+            };
+            assert!(intercept.resolve(id, decision));
+            let raw = tokio::time::timeout(EVENT_TIMEOUT, async {
+                tokio::select! {
+                    result = client => result.unwrap(),
+                    _ = origin.accept() => panic!("synthetic response reached the origin"),
+                }
+            })
+            .await
+            .unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let ProxyEvent::RequestComplete {
+                id: completed,
+                response,
+                body_file,
+                cancelled,
+                ..
+            } = recv_request_complete(&mut receiver).await
+            else {
+                unreachable!();
+            };
+            assert_eq!(completed, id);
+            assert!(!cancelled);
+            assert!(body_file.is_none());
+            if status != 201 {
+                assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+                assert_eq!(body, "Invalid intercepted response status");
+            } else {
+                assert!(head.starts_with("HTTP/1.1 201"), "{head}");
+                assert_eq!(body.as_bytes(), original);
+                let names = response
+                    .headers()
+                    .iter()
+                    .map(|field| (field.name(), field.value()))
+                    .collect::<Vec<_>>();
+                assert!(names.windows(4).any(|fields| fields
+                    == [
+                        (&b"X-Order"[..], &b"first"[..]),
+                        (&b"Set-Cookie"[..], &b"a=1"[..]),
+                        (&b"X-Order"[..], &b"last"[..]),
+                        (&b"Set-Cookie"[..], &b"b=2"[..])
+                    ]));
+                assert_eq!(response.body_metadata().total_seen, original.len());
+                assert_eq!(response.body_metadata().truncated, streamed);
+                if streamed {
+                    assert!(response.body().is_empty());
+                } else {
+                    assert_eq!(response.body().as_ref(), original);
+                }
+            }
+        }
+    }
+    replay_tx
+        .send(ProxiedRequest::new(
+            http::Method::GET,
+            format!("http://{origin_addr}/replay-saved")
+                .parse()
+                .unwrap(),
+            http::Version::HTTP_11,
+            proxyapi_models::HeaderBlock::new(),
+            Bytes::new(),
+            0,
+        ))
+        .await
+        .unwrap();
+    let ProxyEvent::RequestIntercepted { id, .. } =
+        tokio::time::timeout(EVENT_TIMEOUT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected replay interception");
+    };
+    assert!(intercept.resolve(
+        id,
+        InterceptDecision::RespondStream {
+            status: 200,
+            headers: proxyapi_models::HeaderBlock::new(),
+            body: streamed_fixture(fixture).await
+        }
+    ));
+    let ProxyEvent::RequestComplete {
+        id: completed,
+        response,
+        body_file,
+        cancelled,
+        ..
+    } = recv_request_complete(&mut receiver).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(completed, id);
+    assert!(!cancelled);
+    assert!(body_file.is_none());
+    assert!(response.body().is_empty());
+    assert_eq!(response.body_metadata().total_seen, original.len());
+    assert!(response.body_metadata().truncated);
+    assert_eq!(std::fs::read_dir(spool).unwrap().count(), 0);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn h2_reset_of_intercepted_file_stream_emits_cancelled_completion() {
+    use proxyapi::{InterceptConfig, InterceptDecision};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (events, mut receiver) = mpsc::channel(10);
+    let intercept = InterceptConfig::new();
+    intercept.set_enabled(true);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx: events,
+        ca_dir: directory.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept.clone()),
+        body_capture_limit: None,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (mut client, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(1024)
+        .handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = client.send_request(
+        Request::builder()
+            .uri(format!(
+                "http://{}/large-saved",
+                origin.local_addr().unwrap()
+            ))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let ProxyEvent::RequestIntercepted { id, .. } =
+        tokio::time::timeout(EVENT_TIMEOUT, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected interception");
+    };
+    // Far larger than the HTTP/2 windows and proxy buffers, so the stream
+    // is still being read when the client resets it.
+    let fixture = directory.path().join("large-saved");
+    std::fs::write(&fixture, vec![b'x'; 9 * 1024 * 1024]).unwrap();
+    let length = std::fs::metadata(&fixture).unwrap().len();
+    assert!(intercept.resolve(
+        id,
+        InterceptDecision::RespondStream {
+            status: 200,
+            headers: proxyapi_models::HeaderBlock::new(),
+            body: streamed_fixture(&fixture).await
+        }
+    ));
+    let mut body = tokio::time::timeout(EVENT_TIMEOUT, response)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_body();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(!frame.is_empty());
+    drop(body);
+    let ProxyEvent::RequestComplete {
+        id: completed,
+        response,
+        body_file,
+        cancelled,
+        ..
+    } = recv_request_complete(&mut receiver).await
+    else {
+        unreachable!();
+    };
+    assert_eq!(completed, id);
+    assert!(cancelled);
+    assert!(body_file.is_none());
+    assert!(response.body().is_empty());
+    assert!(response.body_metadata().truncated);
+    assert!(response.body_metadata().total_seen >= frame.len());
+    assert!((response.body_metadata().total_seen as u64) < length);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn forward_proxy_relays_204_with_zero_content_length_without_the_field() {
     let _ = rustls::crypto::ring::default_provider().install_default();
