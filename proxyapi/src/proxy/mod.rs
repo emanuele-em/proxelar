@@ -421,7 +421,7 @@ impl Proxy {
                     let context = HttpContext::new(ClientInfo::Ip(remote_addr));
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                         .with_body_capture_limit(self.config.body_capture_limit)
-                .with_body_capture_directory(self.body_capture_directory.clone());
+                        .with_body_capture_directory(self.body_capture_directory.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
@@ -490,7 +490,7 @@ impl Proxy {
                 Some(req) = recv_replay(&mut replay_rx) => {
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                         .with_body_capture_limit(self.config.body_capture_limit)
-                .with_body_capture_directory(self.body_capture_directory.clone());
+                        .with_body_capture_directory(self.body_capture_directory.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
