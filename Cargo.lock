@@ -2822,6 +2822,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "socket2",
  "stats_alloc",
  "tempfile",
  "thiserror 2.0.21",
