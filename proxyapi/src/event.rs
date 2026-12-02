@@ -19,7 +19,10 @@ pub enum ProxyEvent {
         request: Box<ProxiedRequest>,
         /// The captured response.
         response: Box<ProxiedResponse>,
-        /// The request was cancelled before response headers arrived.
+        /// The exchange ended before the proxy had a response to capture: the
+        /// client cancelled it (for example an HTTP/2 stream reset or a closed
+        /// connection), or the proxy abandoned it after an error. `response` is
+        /// then a synthetic, truncated `502 Bad Gateway`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },
