@@ -647,6 +647,9 @@ async fn start_proxy_with_handler<H: HttpHandler>(
     let proxy = Proxy::new(config);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
+        // Binding precedes asynchronous CA setup, so a successful TCP probe
+        // does not make the directory safe to delete. Keep it until shutdown.
+        let _ca_dir = ca_dir;
         proxy
             .start_with_handler(handler, async {
                 shutdown_rx.await.ok();
