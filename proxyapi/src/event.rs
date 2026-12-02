@@ -19,10 +19,24 @@ pub enum ProxyEvent {
         request: Box<ProxiedRequest>,
         /// The captured response.
         response: Box<ProxiedResponse>,
-        /// The exchange ended before the proxy had a response to capture: the
-        /// client cancelled it (for example an HTTP/2 stream reset or a closed
-        /// connection), or the proxy abandoned it after an error. `response` is
-        /// then a synthetic, truncated `502 Bad Gateway`.
+        /// Complete, flushed response capture, rewound to byte zero.
+        ///
+        /// Set only with disk capture (`Proxy::with_body_capture_directory`),
+        /// when the client received the whole body and it fit
+        /// `ProxyConfig::body_capture_limit`. `response` then has an empty
+        /// body marked truncated; read the complete bytes here. Clones share
+        /// the file cursor. The anonymous file is deleted when its last handle
+        /// is dropped, and it is not serialized.
+        #[serde(skip)]
+        body_file: Option<std::sync::Arc<std::fs::File>>,
+        /// The exchange ended before the client received the whole response.
+        ///
+        /// If the client cancelled before the proxy had a response (for
+        /// example an HTTP/2 stream reset or a closed connection), or the proxy
+        /// abandoned the exchange after an error, `response` is a synthetic,
+        /// truncated `502 Bad Gateway`. If the client stopped reading the
+        /// response body, `response` keeps the origin's status and its body is
+        /// marked truncated.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
     },

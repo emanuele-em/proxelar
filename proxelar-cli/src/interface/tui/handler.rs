@@ -559,6 +559,7 @@ mod tests {
                 200,
             )),
             cancelled: false,
+            body_file: None,
         });
         state.select_first();
 

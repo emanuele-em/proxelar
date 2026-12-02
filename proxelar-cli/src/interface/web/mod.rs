@@ -1308,6 +1308,7 @@ mod tests {
                 2,
             )),
             cancelled: false,
+            body_file: None,
         };
         let json = serde_json::to_value(&complete).unwrap();
         let complete_event = json.get("RequestComplete").unwrap();
