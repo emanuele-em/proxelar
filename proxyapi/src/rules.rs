@@ -67,6 +67,7 @@ pub struct RuleHeader {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuleOutcome {
     Forward,
     Respond {
@@ -74,6 +75,7 @@ pub enum RuleOutcome {
         headers: HeaderMap,
         body: Bytes,
     },
+    /// A response whose body is streamed, such as a file served by `map_local`.
     RespondStream {
         status: StatusCode,
         headers: HeaderMap,
@@ -464,15 +466,19 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// Write a file several read buffers long whose bytes differ by offset.
+    async fn write_patterned_file(path: &Path) {
+        let bytes = (0..4 * 64 * 1024 + 7)
+            .map(|index: usize| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        tokio::fs::write(path, bytes).await.unwrap();
+    }
+
     #[tokio::test]
     async fn map_local_head_preserves_large_file_length() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("proxyapi-tests");
-        // A real executable exercises a large existing file without constructing
-        // a matching whole-file allocation in the test itself.
-        tokio::fs::copy(std::env::current_exe().unwrap(), &path)
-            .await
-            .unwrap();
+        write_patterned_file(&path).await;
         let size = tokio::fs::metadata(&path).await.unwrap().len();
         assert!(size > 64 * 1024);
         let mut rules = RouteRules::default();
@@ -504,9 +510,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let directory = tempdir().unwrap();
         let path = directory.path().join("proxyapi-tests");
-        tokio::fs::copy(std::env::current_exe().unwrap(), &path)
-            .await
-            .unwrap();
+        write_patterned_file(&path).await;
         let size = tokio::fs::metadata(&path).await.unwrap().len();
         assert!(size > 64 * 1024);
         let mut rules = RouteRules::default();

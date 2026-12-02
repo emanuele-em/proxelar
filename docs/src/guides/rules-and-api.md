@@ -39,7 +39,7 @@ For mocks, redirects, and header changes, pass a JSON file with `--rules rules.j
 }
 ```
 
-Rules run in file order. Header changes can accumulate; the first matching response-producing rule wins. Map-local paths are constrained to the configured directory and reject traversal.
+Rules run in file order. Header changes can accumulate; the first matching response-producing rule wins. Map-local paths are constrained to the configured directory and reject traversal. Map-local answers `GET` and `HEAD` (other methods get `405`) and streams the file to the client with its `Content-Length`, so large files are not loaded into memory first. Range requests are not supported: a request with a `Range` header gets the whole file with `200`.
 
 Supported `action` values are `map_local`, `map_remote`, `redirect`, `mock`, `set_request_header`, and `remove_request_header`.
 
