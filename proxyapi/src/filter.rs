@@ -1,11 +1,14 @@
 //! Flow filter expression language shared by user interfaces and API clients.
 //!
-//! Supported terms include `host:example.com`, `method:POST`, `status:404`, `status:5xx`,
+//! Supported terms include `host:example.com`, `method:POST`, `status:404`,
 //! `type:json`, `body:error`, `header:x-trace`, and mitmproxy-style aliases
 //! such as `~d`, `~m`, `~s`, `~t`, and `~b`. Combine terms with `&`, `|`,
 //! `!`, and parentheses. Adjacent terms imply AND.
-//! `url_prefix:https://host/path` matches a literal, case-sensitive prefix of
-//! the absolute request URL, preserving the same prefix semantics as routing rules.
+//!
+//! Most values match as case-insensitive substrings. A status class such as
+//! `status:5xx` instead matches every HTTP status from 500 to 599, and
+//! `url_prefix:https://host/path` matches the start of the absolute request
+//! URL exactly, case included, like the `url_prefix` of routing rules.
 
 use std::fmt;
 
@@ -105,9 +108,23 @@ impl FlowFilter {
         Ok(Self { expression })
     }
 
-    /// Parse an HTTP filter using only fields available from a request and
-    /// response's headers and length. Reject unavailable fields up front so a
-    /// missing body cannot silently reverse the meaning of a negated filter.
+    /// Parse a filter that only reads HTTP metadata: the method, URL,
+    /// protocol, status, headers, and body length.
+    ///
+    /// Use it when the flows you match do not keep their bodies, such as an
+    /// index of stored responses. Terms that read bodies or capture
+    /// timestamps (free text, `body:`, `request_body:`, `response_body:`,
+    /// `time:`, and `duration:`) are rejected, even inside `!` or a group, so
+    /// an empty body cannot make `!body:token` select every flow. `size:`
+    /// reads [`ProxiedResponse::body_metadata`], so build such responses with
+    /// [`ProxiedResponse::new_with_body_metadata`].
+    ///
+    /// Match the parsed filter with [`FlowFilter::matches`] as usual.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when [`FlowFilter::parse`] does, or when a term needs
+    /// data other than HTTP metadata.
     pub fn parse_http_metadata(input: &str) -> Result<Self, FilterParseError> {
         let filter = Self::parse(input)?;
         filter.expression.validate_http_metadata()?;
@@ -156,25 +173,32 @@ impl Expression {
             }
             Self::Not(inner) => inner.validate_http_metadata(),
             Self::MatchAll => Ok(()),
-            Self::Term(Term {
-                field:
+            Self::Term(term) => {
+                let rejected = match term.field {
                     Field::Method
                     | Field::Host
                     | Field::Path
                     | Field::Url
+                    | Field::Proto
                     | Field::UrlPrefix
                     | Field::Status
                     | Field::ContentType
                     | Field::Size
                     | Field::Header
                     | Field::RequestHeader
-                    | Field::ResponseHeader,
-                ..
-            }) => Ok(()),
-            Self::Term(term) => Err(FilterParseError::new(format!(
-                "{:?} cannot be matched from HTTP metadata; use method, host, path, url, url_prefix, status, type, size, header, request_header, or response_header",
-                term.field
-            ))),
+                    | Field::ResponseHeader => return Ok(()),
+                    Field::Any => format!("free-text term '{}' searches bodies", term.needle),
+                    Field::Body => "body: reads bodies".to_owned(),
+                    Field::RequestBody => "request_body: reads bodies".to_owned(),
+                    Field::ResponseBody => "response_body: reads bodies".to_owned(),
+                    Field::Time => "time: reads capture timestamps".to_owned(),
+                    Field::Duration => "duration: reads capture timestamps".to_owned(),
+                };
+                Err(FilterParseError::new(format!(
+                    "{rejected}; HTTP metadata filters accept method, host, path, url, url_prefix, proto, \
+                     status, type, size, header, request_header, and response_header"
+                )))
+            }
         }
     }
 
@@ -289,15 +313,13 @@ impl Term {
             }
             Field::Status => {
                 response.is_some_and(|response| {
-                    // A class names the hundreds digit, unlike existing text
-                    // terms such as "2", which can also occur in status 502.
-                    // WebSocket status filters retain their text semantics.
-                    if !websocket {
-                        if let [class @ b'1'..=b'5', b'x', b'x'] = self.needle.as_bytes() {
-                            return response.status().as_u16() / 100 == u16::from(*class - b'0');
-                        }
+                    let status = response.status().as_u16();
+                    // A class such as "4xx" names the hundreds digit, unlike a
+                    // text term such as "2", which also occurs in status 502.
+                    if let [class @ b'1'..=b'9', b'x', b'x'] = self.needle.as_bytes() {
+                        return status / 100 == u16::from(*class - b'0');
                     }
-                    contains(&response.status().as_u16().to_string())
+                    contains(&status.to_string())
                 })
             }
             Field::ContentType => response.is_some_and(|response| {
@@ -644,7 +666,7 @@ fn parse_field(name: &str) -> Option<Field> {
         "host" | "domain" => Some(Field::Host),
         "path" => Some(Field::Path),
         "url" | "uri" => Some(Field::Url),
-        "url_prefix" => Some(Field::UrlPrefix),
+        "url-prefix" | "url_prefix" => Some(Field::UrlPrefix),
         "status" | "status-code" | "status_code" => Some(Field::Status),
         "type" | "content-type" | "content_type" => Some(Field::ContentType),
         "size" => Some(Field::Size),
@@ -808,31 +830,100 @@ mod tests {
 
     #[test]
     fn url_prefix_matches_the_absolute_url_without_lowercasing_paths() {
-        let (base_request, _) = exchange();
+        let (base_request, response) = exchange();
+        let with_url = |url: &str| {
+            ProxiedRequest::new(
+                Method::GET,
+                url.parse().unwrap(),
+                Version::HTTP_11,
+                base_request.headers().clone(),
+                Bytes::new(),
+                base_request.time(),
+            )
+        };
         let prefix = "https://github.com/ArchiveBox/ArchiveBox/releases/";
-        let filter = FlowFilter::parse_http_metadata(&format!("url_prefix:{prefix}")).unwrap();
+        let filter = FlowFilter::parse(&format!("url_prefix:{prefix}")).unwrap();
         for (url, expected) in [
-            ("https://github.com/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", true),
-            ("https://github.com/archivebox/ArchiveBox/releases/tag/v0.9.0", false),
+            (
+                "https://github.com/ArchiveBox/ArchiveBox/releases/tag/v0.9.0",
+                true,
+            ),
+            (
+                "https://github.com/archivebox/ArchiveBox/releases/tag/v0.9.0",
+                false,
+            ),
             ("https://github.com/ArchiveBox/ArchiveBox/releases-notes/", false),
             ("https://github.com/Other/ArchiveBox/releases/", false),
-            ("https://news.ycombinator.com/?next=https://github.com/ArchiveBox/ArchiveBox/releases/", false),
-            ("https://github.com.unrelated.test/ArchiveBox/ArchiveBox/releases/", false),
+            (
+                "https://news.ycombinator.com/?next=https://github.com/ArchiveBox/ArchiveBox/releases/",
+                false,
+            ),
+            (
+                "https://github.com.unrelated.test/ArchiveBox/ArchiveBox/releases/",
+                false,
+            ),
             ("/ArchiveBox/ArchiveBox/releases/tag/v0.9.0", false),
         ] {
-            let request = ProxiedRequest::new(
-                Method::GET, url.parse().unwrap(), Version::HTTP_11,
-                base_request.headers().clone(), Bytes::new(), base_request.time(),
+            assert_eq!(
+                filter.matches(&with_url(url), None, false),
+                expected,
+                "{url}"
             );
-            assert_eq!(filter.matches(&request, None, false), expected, "{url}");
         }
-        // RouteRules accepts partial literal prefixes, including a scheme.
-        assert!(FlowFilter::parse_http_metadata("url_prefix:https://")
+
+        // The field name is case-insensitive and has a hyphenated alias like
+        // the other multi-word fields; the value is not lowercased.
+        for expression in [
+            "URL_PREFIX:https://github.com/ArchiveBox/",
+            "url-prefix:https://github.com/ArchiveBox/",
+        ] {
+            assert!(FlowFilter::parse(expression).unwrap().matches(
+                &with_url("https://github.com/ArchiveBox/ArchiveBox"),
+                None,
+                false
+            ));
+        }
+
+        // Quote a prefix that contains filter operators such as `&`.
+        let query = with_url("https://api.example.test/search?a=1&b=2");
+        assert!(
+            FlowFilter::parse("url_prefix:'https://api.example.test/search?a=1&b'")
+                .unwrap()
+                .matches(&query, None, false)
+        );
+        assert_ne!(
+            FlowFilter::parse("url_prefix:https://api.example.test/search?a=1&b"),
+            FlowFilter::parse("url_prefix:'https://api.example.test/search?a=1&b'")
+        );
+
+        // Like RouteRules, a partial prefix such as the scheme is accepted.
+        assert!(FlowFilter::parse("url_prefix:https://").unwrap().matches(
+            &base_request,
+            None,
+            false
+        ));
+        assert!(!FlowFilter::parse("url_prefix:not-a-url").unwrap().matches(
+            &base_request,
+            None,
+            false
+        ));
+        assert!(FlowFilter::parse("url_prefix:https://api.example.test/")
             .unwrap()
-            .matches(&base_request, None, false));
-        assert!(!FlowFilter::parse_http_metadata("url_prefix:not-a-url")
+            .matches_websocket(&base_request, &response, &[], false));
+        assert!(FlowFilter::parse_http_metadata("url_prefix:https://api.example.test/").is_ok());
+
+        // Raw TCP streams have no URL.
+        let stream = CapturedTcpStream {
+            id: 1,
+            target: "cache.example.test:6379".to_owned(),
+            opened_at: 1_000,
+            chunks: Vec::new(),
+            closed: false,
+        };
+        assert!(!FlowFilter::parse("url_prefix:cache")
             .unwrap()
-            .matches(&base_request, None, false));
+            .matches_tcp(&stream));
+
         for invalid in [
             "url_prefix:",
             "url_prefix:\"\"",
@@ -852,34 +943,58 @@ mod tests {
             "host:example.test & path:/items & url:q=one",
             "header:x-trace & request-header:alpha & response-header:json",
             "type:json & size:15b",
+            "proto:https & ~m post & ~s 201 & ~d example & ~t json & ~h x-trace",
         ] {
-            assert!(FlowFilter::parse_http_metadata(expression)
-                .unwrap()
-                .matches(&request, Some(&response), false));
-        }
-        for expression in [
-            "body:result",
-            "!body:result",
-            "method:POST | !response-body:result",
-            "!(request-body:request & status:200)",
-            "time:1000",
-            "duration:1s",
-            "proto:https",
-            "unknown:value",
-            "payload",
-        ] {
-            assert!(FlowFilter::parse(expression).is_ok(), "{expression}");
             assert!(
-                FlowFilter::parse_http_metadata(expression).is_err(),
+                FlowFilter::parse_http_metadata(expression)
+                    .unwrap()
+                    .matches(&request, Some(&response), false),
                 "{expression}"
             );
         }
-        assert!(FlowFilter::parse_http_metadata("status:200 &").is_err());
+        for (expression, reason) in [
+            ("body:result", "body: reads bodies"),
+            ("!body:result", "body: reads bodies"),
+            ("~b result", "body: reads bodies"),
+            (
+                "method:POST | !response-body:result",
+                "response_body: reads bodies",
+            ),
+            (
+                "!(request-body:request & status:200)",
+                "request_body: reads bodies",
+            ),
+            ("time:1000", "time: reads capture timestamps"),
+            ("duration:1s", "duration: reads capture timestamps"),
+            ("unknown:value", "free-text term 'unknown:value'"),
+            ("status:200 payload", "free-text term 'payload'"),
+        ] {
+            assert!(FlowFilter::parse(expression).is_ok(), "{expression}");
+            let error = FlowFilter::parse_http_metadata(expression)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with(reason), "{expression}: {error}");
+            assert!(error.contains("accept method, host"), "{error}");
+        }
+        // Syntax errors are reported as they are by `parse`.
+        assert_eq!(
+            FlowFilter::parse_http_metadata("status:200 &"),
+            FlowFilter::parse("status:200 &")
+        );
     }
 
     #[test]
-    fn http_status_classes_match_without_changing_substring_or_websocket_terms() {
+    fn http_status_classes_match_the_hundreds_digit() {
         let (request, base_response) = exchange();
+        let with_status = |status: u16| {
+            ProxiedResponse::new(
+                StatusCode::from_u16(status).unwrap(),
+                base_response.version(),
+                base_response.headers().clone(),
+                base_response.body().clone(),
+                base_response.time(),
+            )
+        };
         for (status, class) in [
             (100, "1xx"),
             (199, "1xx"),
@@ -891,15 +1006,10 @@ mod tests {
             (499, "4xx"),
             (502, "5xx"),
             (599, "5xx"),
+            (999, "9xx"),
         ] {
-            let response = ProxiedResponse::new(
-                StatusCode::from_u16(status).unwrap(),
-                base_response.version(),
-                base_response.headers().clone(),
-                base_response.body().clone(),
-                base_response.time(),
-            );
-            for candidate in ["1xx", "2xx", "3xx", "4xx", "5xx"] {
+            let response = with_status(status);
+            for candidate in ["1xx", "2xx", "3xx", "4xx", "5xx", "9xx"] {
                 let filter = FlowFilter::parse(&format!("status:{candidate}")).unwrap();
                 assert_eq!(
                     filter.matches(&request, Some(&response), false),
@@ -907,7 +1017,6 @@ mod tests {
                     "status={status}, class={candidate}"
                 );
                 assert!(!filter.matches(&request, None, false));
-                assert!(!filter.matches_websocket(&request, &response, &[], false));
             }
             assert_eq!(
                 FlowFilter::parse("url:items & (status:4xx | status:5xx)")
@@ -915,25 +1024,57 @@ mod tests {
                     .matches(&request, Some(&response), false),
                 matches!(status, 404 | 499 | 502 | 599)
             );
-            if status == 502 {
-                assert!(FlowFilter::parse("status:2").unwrap().matches(
-                    &request,
-                    Some(&response),
-                    false
-                ));
-                assert!(FlowFilter::parse("~s 5XX").unwrap().matches(
-                    &request,
-                    Some(&response),
-                    false
-                ));
-                assert!(FlowFilter::parse("status:live").unwrap().matches_websocket(
-                    &request,
-                    &response,
-                    &[],
-                    false
-                ));
-            }
         }
+
+        // Classes are case-insensitive and work with the `~s` alias, while
+        // other status values keep their substring meaning.
+        let bad_gateway = with_status(502);
+        for (expression, expected) in [
+            ("~s 5XX", true),
+            ("status:5Xx", true),
+            ("!status:5xx", false),
+            ("status:2", true),
+            ("status:50", true),
+            ("status:0xx", false),
+            ("status:xx", false),
+            ("status:5xxx", false),
+        ] {
+            assert_eq!(
+                FlowFilter::parse(expression)
+                    .unwrap()
+                    .matches(&request, Some(&bad_gateway), false),
+                expected,
+                "{expression}"
+            );
+        }
+
+        // A WebSocket row shows its 101 handshake status, so `status:1xx`
+        // selects it; live/closed state terms keep working.
+        let switching = with_status(101);
+        let one_xx = FlowFilter::parse("status:1xx").unwrap();
+        assert!(one_xx.matches_websocket(&request, &switching, &[], false));
+        assert!(!FlowFilter::parse("status:2xx").unwrap().matches_websocket(
+            &request,
+            &switching,
+            &[],
+            false
+        ));
+        assert!(FlowFilter::parse("status:live").unwrap().matches_websocket(
+            &request,
+            &switching,
+            &[],
+            false
+        ));
+
+        // Non-HTTP flows have no HTTP status, so a class never selects them.
+        let stream = CapturedTcpStream {
+            id: 1,
+            target: "cache.example.test:6379".to_owned(),
+            opened_at: 1_000,
+            chunks: Vec::new(),
+            closed: false,
+        };
+        assert!(!one_xx.matches_tcp(&stream));
     }
 
     #[test]
