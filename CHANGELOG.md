@@ -17,6 +17,7 @@
 - Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin.
 - Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
 - Fixed requests staying pending forever, in the interfaces and in interception, when the client cancels them or the exchange ends before the proxy has a response. They now complete with a truncated `502` and are marked as cancelled.
+- Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away.
 
 ### Dependencies
 

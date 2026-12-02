@@ -190,6 +190,7 @@ impl Listener {
         match self {
             Self::Tcp(listener) => {
                 let (stream, address) = listener.accept().await?;
+                disable_nagle(&stream);
                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
             }
             #[cfg(unix)]
@@ -725,9 +726,25 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
     }
 }
 
+/// Turn off Nagle's algorithm on a proxied TCP socket.
+///
+/// The proxy writes heads, body chunks and tunnel handshakes as separate
+/// writes; with Nagle on, a small write that is already ready waits for the
+/// acknowledgment of the previous one. This is a latency setting only, so a
+/// failure is logged and the connection is still served.
+pub(super) fn disable_nagle(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!("Failed to disable Nagle's algorithm: {error}");
+    }
+}
+
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
-        Some(listener) => listener.accept().await,
+        Some(listener) => {
+            let (stream, address) = listener.accept().await?;
+            disable_nagle(&stream);
+            Ok((stream, address))
+        }
         None => std::future::pending().await,
     }
 }
@@ -766,6 +783,26 @@ mod tests {
     use bytes::Bytes;
     use http::{Method, Version};
     use std::io;
+
+    #[tokio::test]
+    async fn accepted_tcp_sockets_disable_nagle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
+        assert!(accepted.nodelay().unwrap());
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = Listener::Tcp(listener).accept().await.unwrap();
+        match accepted {
+            ClientStream::Tcp(stream) => assert!(stream.nodelay().unwrap()),
+            #[cfg(unix)]
+            ClientStream::Unix(_) => panic!("expected TCP socket"),
+        }
+    }
 
     #[test]
     fn benign_shutdown_error_detection_matches_expected_messages() {
