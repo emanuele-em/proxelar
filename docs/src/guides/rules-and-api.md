@@ -85,6 +85,6 @@ For a `modify` decision, `body` can be a UTF-8 string or `{ "bytes": [0, 255, ..
 Flow and session responses use this same ordered representation, preserving
 duplicates and using `value_base64` whenever a value is not valid UTF-8.
 
-Filter terms include `host:`, `method:`, `status:`, `type:`, `body:`, `header:`, `request_body:`, and `response_body:`. Combine terms with `&`, `|`, `!`, parentheses, or adjacent implicit AND. The aliases `~d`, `~m`, `~s`, `~t`, `~b`, and `~h` are also accepted.
+Filter terms include `host:`, `method:`, `status:`, `type:`, `body:`, `header:`, `request_body:`, and `response_body:`. `status:` also accepts a status class: `status:4xx | status:5xx` selects every error response. Combine terms with `&`, `|`, `!`, parentheses, or adjacent implicit AND. The aliases `~d`, `~m`, `~s`, `~t`, `~b`, and `~h` are also accepted.
 
 The API is intended for one trusted local operator. A token is authentication, not transport security; keep the listener on loopback or put remote access behind an authenticated TLS tunnel.

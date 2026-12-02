@@ -4,6 +4,9 @@
 //! `type:json`, `body:error`, `header:x-trace`, and mitmproxy-style aliases
 //! such as `~d`, `~m`, `~s`, `~t`, and `~b`. Combine terms with `&`, `|`,
 //! `!`, and parentheses. Adjacent terms imply AND.
+//!
+//! Most values match as case-insensitive substrings. A status class such as
+//! `status:5xx` instead matches every HTTP status from 500 to 599.
 
 use std::fmt;
 
@@ -241,7 +244,15 @@ impl Term {
             Field::Path => contains(request.uri().path()),
             Field::Url => contains(&request.uri().to_string()),
             Field::Status => {
-                response.is_some_and(|response| contains(&response.status().as_u16().to_string()))
+                response.is_some_and(|response| {
+                    let status = response.status().as_u16();
+                    // A class such as "4xx" names the hundreds digit, unlike a
+                    // text term such as "2", which also occurs in status 502.
+                    if let [class @ b'1'..=b'9', b'x', b'x'] = self.needle.as_bytes() {
+                        return status / 100 == u16::from(*class - b'0');
+                    }
+                    contains(&status.to_string())
+                })
             }
             Field::ContentType => response.is_some_and(|response| {
                 response
@@ -732,6 +743,100 @@ mod tests {
                 "filter should match: {filter}"
             );
         }
+    }
+
+    #[test]
+    fn http_status_classes_match_the_hundreds_digit() {
+        let (request, base_response) = exchange();
+        let with_status = |status: u16| {
+            ProxiedResponse::new(
+                StatusCode::from_u16(status).unwrap(),
+                base_response.version(),
+                base_response.headers().clone(),
+                base_response.body().clone(),
+                base_response.time(),
+            )
+        };
+        for (status, class) in [
+            (100, "1xx"),
+            (199, "1xx"),
+            (200, "2xx"),
+            (299, "2xx"),
+            (301, "3xx"),
+            (399, "3xx"),
+            (404, "4xx"),
+            (499, "4xx"),
+            (502, "5xx"),
+            (599, "5xx"),
+            (999, "9xx"),
+        ] {
+            let response = with_status(status);
+            for candidate in ["1xx", "2xx", "3xx", "4xx", "5xx", "9xx"] {
+                let filter = FlowFilter::parse(&format!("status:{candidate}")).unwrap();
+                assert_eq!(
+                    filter.matches(&request, Some(&response), false),
+                    candidate == class,
+                    "status={status}, class={candidate}"
+                );
+                assert!(!filter.matches(&request, None, false));
+            }
+            assert_eq!(
+                FlowFilter::parse("url:items & (status:4xx | status:5xx)")
+                    .unwrap()
+                    .matches(&request, Some(&response), false),
+                matches!(status, 404 | 499 | 502 | 599)
+            );
+        }
+
+        // Classes are case-insensitive and work with the `~s` alias, while
+        // other status values keep their substring meaning.
+        let bad_gateway = with_status(502);
+        for (expression, expected) in [
+            ("~s 5XX", true),
+            ("status:5Xx", true),
+            ("!status:5xx", false),
+            ("status:2", true),
+            ("status:50", true),
+            ("status:0xx", false),
+            ("status:xx", false),
+            ("status:5xxx", false),
+        ] {
+            assert_eq!(
+                FlowFilter::parse(expression)
+                    .unwrap()
+                    .matches(&request, Some(&bad_gateway), false),
+                expected,
+                "{expression}"
+            );
+        }
+
+        // A WebSocket row shows its 101 handshake status, so `status:1xx`
+        // selects it; live/closed state terms keep working.
+        let switching = with_status(101);
+        let one_xx = FlowFilter::parse("status:1xx").unwrap();
+        assert!(one_xx.matches_websocket(&request, &switching, &[], false));
+        assert!(!FlowFilter::parse("status:2xx").unwrap().matches_websocket(
+            &request,
+            &switching,
+            &[],
+            false
+        ));
+        assert!(FlowFilter::parse("status:live").unwrap().matches_websocket(
+            &request,
+            &switching,
+            &[],
+            false
+        ));
+
+        // Non-HTTP flows have no HTTP status, so a class never selects them.
+        let stream = CapturedTcpStream {
+            id: 1,
+            target: "cache.example.test:6379".to_owned(),
+            opened_at: 1_000,
+            chunks: Vec::new(),
+            closed: false,
+        };
+        assert!(!one_xx.matches_tcp(&stream));
     }
 
     #[test]

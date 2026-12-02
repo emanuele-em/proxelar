@@ -46,6 +46,7 @@ Press `/` to enter filter mode. Plain text searches across the flow. Use `column
 | `host:github` | rows whose host contains `github` |
 | `path:/api` | rows whose path contains `/api` |
 | `status:404` | rows whose status contains `404` |
+| `status:4xx` | rows whose status is between 400 and 499; also `1xx`, `2xx`, `3xx`, `5xx` |
 | `type:json` | rows whose content-type contains `json` |
 | `size:1.5` | rows whose formatted size contains `1.5` |
 | `duration:slow` | rows whose formatted duration contains `slow` |
