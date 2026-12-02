@@ -1,6 +1,6 @@
 //! Flow filter expression language shared by user interfaces and API clients.
 //!
-//! Supported terms include `host:example.com`, `method:POST`, `status:404`,
+//! Supported terms include `host:example.com`, `method:POST`, `status:404`, `status:5xx`,
 //! `type:json`, `body:error`, `header:x-trace`, and mitmproxy-style aliases
 //! such as `~d`, `~m`, `~s`, `~t`, and `~b`. Combine terms with `&`, `|`,
 //! `!`, and parentheses. Adjacent terms imply AND.
@@ -241,7 +241,17 @@ impl Term {
             Field::Path => contains(request.uri().path()),
             Field::Url => contains(&request.uri().to_string()),
             Field::Status => {
-                response.is_some_and(|response| contains(&response.status().as_u16().to_string()))
+                response.is_some_and(|response| {
+                    // A class names the hundreds digit, unlike existing text
+                    // terms such as "2", which can also occur in status 502.
+                    // WebSocket status filters retain their text semantics.
+                    if !websocket {
+                        if let [class @ b'1'..=b'5', b'x', b'x'] = self.needle.as_bytes() {
+                            return response.status().as_u16() / 100 == u16::from(*class - b'0');
+                        }
+                    }
+                    contains(&response.status().as_u16().to_string())
+                })
             }
             Field::ContentType => response.is_some_and(|response| {
                 response
@@ -731,6 +741,65 @@ mod tests {
                 parsed.matches(&request, Some(&response), false),
                 "filter should match: {filter}"
             );
+        }
+    }
+
+    #[test]
+    fn http_status_classes_match_without_changing_substring_or_websocket_terms() {
+        let (request, base_response) = exchange();
+        for (status, class) in [
+            (100, "1xx"),
+            (199, "1xx"),
+            (200, "2xx"),
+            (299, "2xx"),
+            (301, "3xx"),
+            (399, "3xx"),
+            (404, "4xx"),
+            (499, "4xx"),
+            (502, "5xx"),
+            (599, "5xx"),
+        ] {
+            let response = ProxiedResponse::new(
+                StatusCode::from_u16(status).unwrap(),
+                base_response.version(),
+                base_response.headers().clone(),
+                base_response.body().clone(),
+                base_response.time(),
+            );
+            for candidate in ["1xx", "2xx", "3xx", "4xx", "5xx"] {
+                let filter = FlowFilter::parse(&format!("status:{candidate}")).unwrap();
+                assert_eq!(
+                    filter.matches(&request, Some(&response), false),
+                    candidate == class,
+                    "status={status}, class={candidate}"
+                );
+                assert!(!filter.matches(&request, None, false));
+                assert!(!filter.matches_websocket(&request, &response, &[], false));
+            }
+            assert_eq!(
+                FlowFilter::parse("url:items & (status:4xx | status:5xx)")
+                    .unwrap()
+                    .matches(&request, Some(&response), false),
+                matches!(status, 404 | 499 | 502 | 599)
+            );
+            if status == 502 {
+                assert!(FlowFilter::parse("status:2").unwrap().matches(
+                    &request,
+                    Some(&response),
+                    false
+                ));
+                assert!(FlowFilter::parse("~s 5XX").unwrap().matches(
+                    &request,
+                    Some(&response),
+                    false
+                ));
+                assert!(FlowFilter::parse("status:live").unwrap().matches_websocket(
+                    &request,
+                    &response,
+                    &[],
+                    false
+                ));
+            }
         }
     }
 
