@@ -13,11 +13,11 @@
 
 ### Bug fixes
 
-- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged.
-- Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin.
-- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
-- Fixed requests staying pending forever, in the interfaces and in interception, when the client cancels them or the exchange ends before the proxy has a response. They now complete with a truncated `502` and are marked as cancelled.
-- Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away.
+- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged. ([#226](https://github.com/emanuele-em/proxelar/pull/226) by @pirate)
+- Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin. ([#227](https://github.com/emanuele-em/proxelar/pull/227) by @pirate)
+- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection. ([#228](https://github.com/emanuele-em/proxelar/pull/228) by @pirate)
+- Fixed requests staying pending forever, in the interfaces and in interception, when the client cancels them or the exchange ends before the proxy has a response. They now complete with a truncated `502` and are marked as cancelled. ([#229](https://github.com/emanuele-em/proxelar/pull/229) by @pirate)
+- Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away. ([#230](https://github.com/emanuele-em/proxelar/pull/230) by @pirate)
 - Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
 
 ### Dependencies
@@ -29,7 +29,7 @@
 ### Updating from 0.7
 
 - **Client identity in the Rust API:** `HttpContext::remote_addr` is replaced by `HttpContext::client`, a `ClientInfo`. TCP clients are `ClientInfo::Ip(addr)`, carrying the address `remote_addr` held. `HttpContext` is now `#[non_exhaustive]`: build it with `HttpContext::new`. ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
-- **Cancelled exchanges in `ProxyEvent::RequestComplete`:** the variant has a new `cancelled` field. Use `..` in patterns and `cancelled: false` when you build the event. Serialized events without the field still load, and the field is left out when it is false.
+- **Cancelled exchanges in `ProxyEvent::RequestComplete`:** the variant has a new `cancelled` field. Use `..` in patterns and `cancelled: false` when you build the event. Serialized events without the field still load, and the field is left out when it is false. ([#229](https://github.com/emanuele-em/proxelar/pull/229) by @pirate)
 
 ## [0.7.0] - 2026-11-18
 
