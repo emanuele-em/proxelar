@@ -18,7 +18,7 @@
 - Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection.
 - Fixed requests staying pending forever, in the interfaces and in interception, when the client cancels them or the exchange ends before the proxy has a response. They now complete with a truncated `502` and are marked as cancelled.
 - Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away.
-- Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`).
+- Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
 
 ### Dependencies
 
