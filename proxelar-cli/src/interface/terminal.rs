@@ -74,6 +74,7 @@ fn render_event(event: &ProxyEvent) -> TerminalOutput {
             id,
             request,
             response,
+            ..
         } => {
             let now = jiff::ZonedDateTime::now().strftime("%H:%M:%S");
             let method = request.method().as_str();
@@ -202,6 +203,8 @@ mod tests {
             id: 7,
             request: request.clone(),
             response: response.clone(),
+            cancelled: false,
+            body_file: None,
         }) {
             TerminalOutput::Stdout(line) => {
                 assert!(line.contains("#7"));
@@ -295,6 +298,8 @@ mod tests {
             id: 1,
             request: request.clone(),
             response,
+            cancelled: false,
+            body_file: None,
         })
         .await
         .unwrap();

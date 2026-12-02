@@ -9,19 +9,31 @@
 
 ### New features
 
+- **Disk body capture in the Rust API:** `Proxy::with_body_capture_directory` and `CapturingHandler::with_body_capture_directory` stream response bodies into anonymous temporary files instead of memory, applying backpressure with bounded buffers. A complete capture is available as `ProxyEvent::RequestComplete::body_file`; `ProxyConfig::body_capture_limit` bounds each file.
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon). ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
 
 ### Bug fixes
 
-- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged.
+- Fixed HTTP/1 responses such as NPR podcast feeds being rejected when `Connection` names `Transfer-Encoding`; request framing validation remains unchanged. ([#226](https://github.com/emanuele-em/proxelar/pull/226) by @pirate)
+- Include the proxy CA in generated TCP and HTTP/3 certificate chains so clients can match a CA public-key pin. ([#227](https://github.com/emanuele-em/proxelar/pull/227) by @pirate)
+- Reject truncated intercepted uploads with HTTP 400 before opening an upstream connection. ([#228](https://github.com/emanuele-em/proxelar/pull/228) by @pirate)
+- Fixed requests staying pending forever, in the interfaces and in interception, when the client cancels them or the exchange ends before the proxy has a response. They now complete with a truncated `502` and are marked as cancelled. ([#229](https://github.com/emanuele-em/proxelar/pull/229) by @pirate)
+- Fixed responses recorded as complete when the client stopped reading them partway: their body is now marked truncated and the exchange as cancelled.
+- Fixed small body chunks and tunnel handshakes waiting on Nagle's algorithm: client, upstream and raw tunnel TCP sockets now send each write right away. ([#230](https://github.com/emanuele-em/proxelar/pull/230) by @pirate)
+- Fixed bursts of new client connections, such as many clients reconnecting after a restart, stalling before the proxy accepted them: the proxy listener now asks for a backlog of 4096 connections instead of 128. The operating system may cap it lower (`somaxconn`). ([#233](https://github.com/emanuele-em/proxelar/pull/233) by @pirate)
+- Fixed HTTP/1 requests waiting behind a slow download: when all five connections to a server are busy, a queued request now uses the first connection that frees up instead of waiting for one particular connection.
 
 ### Dependencies
 
 - Fixed a stack overflow advisory in `url` (RUSTSEC-2026-0592): it is now at least 2.5.9. heapless is updated to 0.9.4 for RUSTSEC-2026-0578. ([#223](https://github.com/emanuele-em/proxelar/pull/223) by @emanuele-em)
+- Fixed an out-of-bounds read on malformed IPv6 extension headers in `etherparse`, used by WireGuard mode (RUSTSEC-2026-0596): it is now at least 0.16.1.
+- RUSTSEC-2026-0620 in `curve25519-dalek` 4.1.3, used by WireGuard mode through `boringtun`, does not affect Proxelar: it only applies to the AVX-512 backend, which the 4.x series enables only on nightly Rust, and Proxelar is built with stable Rust. The dependency checks ignore it until `boringtun` moves to a patched release.
 
 ### Updating from 0.7
 
 - **Client identity in the Rust API:** `HttpContext::remote_addr` is replaced by `HttpContext::client`, a `ClientInfo`. TCP clients are `ClientInfo::Ip(addr)`, carrying the address `remote_addr` held. `HttpContext` is now `#[non_exhaustive]`: build it with `HttpContext::new`. ([#215](https://github.com/emanuele-em/proxelar/pull/215) by @ajanon)
+- **Cancelled exchanges in `ProxyEvent::RequestComplete`:** the variant has a new `cancelled` field. Use `..` in patterns and `cancelled: false` when you build the event. Serialized events without the field still load, and the field is left out when it is false. ([#229](https://github.com/emanuele-em/proxelar/pull/229) by @pirate)
+- **Response files in `ProxyEvent::RequestComplete`:** the variant has a new `body_file` field. Set it to `None` when you build the event. With disk capture, the event's in-memory response body is empty and marked truncated; read the complete bytes from `body_file`.
 
 ## [0.7.0] - 2026-11-18
 

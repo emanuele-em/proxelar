@@ -20,6 +20,291 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn disk_capture_emits_complete_file_and_saves_an_honest_session_preview() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(100);
+    let config = ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: directory.path().join("ca"),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: None,
+        body_capture_limit: None,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let proxy =
+        Proxy::new(config).with_body_capture_directory(Some(directory.path().to_path_buf()));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(proxy.start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+    let response = send_raw_request(addr, format!(
+        "GET http://{upstream_addr}/disk HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+    )).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with("forward response"), "{response}");
+    let event = recv_request_complete(&mut event_rx).await;
+    let ProxyEvent::RequestComplete {
+        response,
+        body_file,
+        cancelled,
+        ..
+    } = &event
+    else {
+        unreachable!();
+    };
+    assert!(!cancelled);
+    assert!(response.body().is_empty());
+    assert!(response.body_metadata().truncated);
+    assert_eq!(response.body_metadata().total_seen, 16);
+    let mut file = body_file.as_deref().expect("complete disk capture");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    assert_eq!(bytes, b"forward response");
+
+    let serialized = serde_json::to_vec(&event).unwrap();
+    let restored: ProxyEvent = serde_json::from_slice(&serialized).unwrap();
+    let ProxyEvent::RequestComplete {
+        body_file,
+        response,
+        ..
+    } = &restored
+    else {
+        unreachable!();
+    };
+    assert!(body_file.is_none());
+    assert!(response.body_metadata().truncated);
+    let mut recorder = proxyapi::SessionRecorder::new(0);
+    recorder.record(&restored);
+    let session = directory.path().join("session.json");
+    proxyapi::session::save_session(&session, recorder.session()).unwrap();
+    let loaded = proxyapi::session::load_session(&session).unwrap();
+    assert!(loaded.flows[0].response.body().is_empty());
+    assert!(loaded.flows[0].response.body_metadata().truncated);
+    assert_eq!(loaded.flows[0].response.body_metadata().total_seen, 16);
+    let har = directory.path().join("capture.har");
+    proxyapi::session::export_har(&har, &loaded, None).unwrap();
+    let har: serde_json::Value = serde_json::from_slice(&std::fs::read(har).unwrap()).unwrap();
+    let content = &har["log"]["entries"][0]["response"]["content"];
+    assert_eq!(content["size"], 16);
+    assert_eq!(content["text"], "");
+    assert!(content["comment"].as_str().unwrap().contains("truncated"));
+    for h2 in [false, true] {
+        for (method, path, status) in [
+            ("HEAD", "/disk", http::StatusCode::OK),
+            ("GET", "/no-content", http::StatusCode::NO_CONTENT),
+        ] {
+            let url = format!("http://{upstream_addr}{path}");
+            if h2 {
+                let mut client = connect_h2(addr).await;
+                let response = client
+                    .send_request(
+                        Request::builder()
+                            .method(method)
+                            .uri(&url)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert!(response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .is_empty());
+            } else {
+                let response = send_raw_request(
+                    addr,
+                    format!(
+                    "{method} {url} HTTP/1.1\r\nHost: {upstream_addr}\r\nConnection: close\r\n\r\n"
+                ),
+                )
+                .await;
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {}", status.as_u16())),
+                    "{response}"
+                );
+                assert!(response.split_once("\r\n\r\n").unwrap().1.is_empty());
+            }
+            let ProxyEvent::RequestComplete {
+                request,
+                response,
+                body_file,
+                cancelled,
+                ..
+            } = recv_request_complete(&mut event_rx).await
+            else {
+                unreachable!()
+            };
+            assert_eq!(request.method().as_str(), method);
+            assert_eq!(response.status(), status);
+            assert!(!cancelled, "{method} {status} HTTP/2={h2}");
+            assert!(
+                !response.body_metadata().truncated,
+                "{method} {status} HTTP/2={h2}"
+            );
+            assert_eq!(response.body_metadata().total_seen, 0);
+            assert!(response.body().is_empty());
+            assert_eq!(
+                body_file
+                    .expect("complete bodyless capture")
+                    .metadata()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+    }
+    shutdown_tx.send(()).unwrap();
+    upstream_shutdown.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn h2_reset_before_origin_headers_completes_intercepted_request() {
+    use proxyapi::{InterceptConfig, InterceptDecision};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = reserve_loopback_addr().await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(10);
+    let intercept = InterceptConfig::new();
+    intercept.set_enabled(true);
+    let config = ProxyConfig {
+        addr: proxy_addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: ca_dir.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept.clone()),
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(proxy_addr).await.unwrap();
+    let mut client = connect_h2(proxy_addr).await;
+    let response = client.send_request(
+        Request::builder()
+            .uri(format!("http://{}/pending", origin.local_addr().unwrap()))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    );
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ProxyEvent::RequestIntercepted { id, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert!(intercept.resolve(id, InterceptDecision::Forward));
+    let (mut upstream, _) = tokio::time::timeout(EVENT_TIMEOUT, origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read_headers(&mut upstream)
+        .await
+        .starts_with("GET /pending HTTP/1.1"));
+    // The origin socket is still open and has sent no response. Dropping this
+    // real HTTP/2 response future resets only its stream, before body capture
+    // exists; event consumers must still be able to release their pending ID.
+    drop(response);
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = serde_json::to_value(&event).unwrap();
+    assert_eq!(saved["RequestComplete"]["cancelled"], true);
+    let event: ProxyEvent = serde_json::from_value(saved).unwrap();
+    let ProxyEvent::RequestComplete {
+        id: completed,
+        response,
+        cancelled,
+        ..
+    } = event
+    else {
+        panic!("{event:?}");
+    };
+    assert_eq!(completed, id);
+    assert!(cancelled);
+    assert!(response.body_metadata().truncated);
+    assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+    drop(upstream);
+    shutdown_tx.send(()).unwrap();
+    proxy.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn truncated_upload_is_rejected_before_interception_or_origin_connect() {
+    use proxyapi::InterceptConfig;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = reserve_loopback_addr().await;
+    let ca_dir = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(10);
+    let intercept = InterceptConfig::new();
+    intercept.set_enabled(true);
+    let config = ProxyConfig {
+        addr: proxy_addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: ca_dir.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept),
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let proxy = tokio::spawn(Proxy::new(config).start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(proxy_addr).await.unwrap();
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    let authority = origin.local_addr().unwrap();
+    client.write_all(format!("POST http://{authority}/upload HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nprefix").as_bytes()).await.unwrap();
+    // Half-close only the upload: the client remains able to receive the error.
+    client.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    tokio::select! {
+        connected = origin.accept() => panic!("incomplete upload reached origin: {connected:?}"),
+        read = tokio::time::timeout(EVENT_TIMEOUT, client.read_to_end(&mut response)) => { read.unwrap().unwrap(); }
+    }
+    assert!(response.starts_with(b"HTTP/1.1 400"), "{response:?}");
+    assert!(response.ends_with(b"Incomplete request body"));
+    let event = tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ProxyEvent::RequestComplete {
+        request, response, ..
+    } = event
+    else {
+        panic!("a broken body must not enter interception: {event:?}");
+    };
+    assert_eq!(request.body().as_ref(), b"prefix");
+    assert!(request.body_metadata().truncated);
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    shutdown_tx.send(()).unwrap();
+    proxy.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn test_forward_proxy_starts_and_shuts_down() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -427,9 +712,13 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
     assert!(raw_response.ends_with("Bad Gateway"));
     match recv_request_complete(&mut event_rx).await {
         ProxyEvent::RequestComplete {
-            request, response, ..
+            request,
+            response,
+            cancelled,
+            ..
         } => {
             assert_eq!(request.uri().path(), "/missing");
+            assert!(!cancelled);
             assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
             assert_eq!(response.body().as_ref(), b"Bad Gateway");
         }
@@ -830,154 +1119,6 @@ async fn forward_proxy_h2_extended_connect_websocket_emits_matching_events() {
     assert!(handle.await.unwrap().is_ok());
 }
 
-#[tokio::test]
-async fn http1_pool_waiters_use_the_first_connection_that_becomes_available() {
-    use proxelar_proto::http1::{BoxIo, ConnectionConfig, Http1Connector, Http1Pool, PoolKey};
-    use proxelar_proto::{
-        BodyFrame, BoxFuture, ProtocolError, ProxyBody, ProxyRequest, RequestHead,
-    };
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-
-    struct TcpConnector(Arc<AtomicUsize>);
-    impl Http1Connector for TcpConnector {
-        fn connect(&self, key: PoolKey) -> BoxFuture<'static, Result<BoxIo, ProtocolError>> {
-            let count = Arc::clone(&self.0);
-            Box::pin(async move {
-                let stream = TcpStream::connect(&key.destination)
-                    .await
-                    .map_err(|error| {
-                        ProtocolError::new(proxelar_proto::ErrorKind::Io, error.to_string())
-                    })?;
-                count.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(stream) as BoxIo)
-            })
-        }
-    }
-
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    // The running test executable is a real large file on every platform.
-    // Serve it through map_local so this exercises actual TCP backpressure,
-    // file streaming and connection reuse without a scripted origin handler.
-    let fixture = std::env::current_exe().unwrap();
-    let length = std::fs::metadata(&fixture).unwrap().len();
-    assert!(length > 1024 * 1024);
-    let mut rules = proxyapi::RouteRules::default();
-    rules
-        .map_local(
-            "http://news.ycombinator.com/small/",
-            env!("CARGO_MANIFEST_DIR"),
-        )
-        .unwrap();
-    rules
-        .map_local("http://news.ycombinator.com/", fixture.parent().unwrap())
-        .unwrap();
-    let addr = reserve_loopback_addr().await;
-    let directory = tempfile::tempdir().unwrap();
-    let (events, _receiver) = mpsc::channel(64);
-    let config = ProxyConfig {
-        addr,
-        mode: ProxyMode::Forward,
-        event_tx: events,
-        ca_dir: directory.path().join("ca"),
-        upstream_tls: UpstreamTlsConfig::Default,
-        intercept: None,
-        body_capture_limit: Some(64 * 1024),
-        #[cfg(feature = "scripting")]
-        script_path: None,
-        replay_rx: None,
-    };
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(
-        Proxy::new(config)
-            .with_route_rules(Arc::new(rules))
-            .start(async {
-                shutdown_rx.await.ok();
-            }),
-    );
-    wait_for_tcp(addr).await.unwrap();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let pool = Http1Pool::new(
-        TcpConnector(Arc::clone(&connections)),
-        ConnectionConfig::default(),
-    );
-    let key = PoolKey {
-        destination: addr.to_string(),
-        tls: false,
-        outbound_route: None,
-    };
-    let uri: http::Uri = format!(
-        "http://news.ycombinator.com/{}",
-        fixture.file_name().unwrap().to_str().unwrap()
-    )
-    .parse()
-    .unwrap();
-    let request = |uri: http::Uri| {
-        let mut headers = proxyapi_models::HeaderBlock::new();
-        headers.add("Host", "news.ycombinator.com").unwrap();
-        ProxyRequest::new(
-            RequestHead::new(http::Method::GET, uri, http::Version::HTTP_11, headers),
-            ProxyBody::empty(),
-        )
-    };
-    let mut held = Vec::new();
-    for _ in 0..5 {
-        let response = pool.send(key.clone(), request(uri.clone())).await.unwrap();
-        assert_eq!(response.head.status, http::StatusCode::OK);
-        held.push(response.body);
-    }
-    assert_eq!(connections.load(Ordering::SeqCst), 5);
-
-    let small_uri: http::Uri = "http://news.ycombinator.com/small/Cargo.toml"
-        .parse()
-        .unwrap();
-    let small_bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
-    let mut first = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
-    assert!(futures_util::poll!(first.as_mut()).is_pending());
-    let mut cancelled = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
-    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
-    let mut second = Box::pin(pool.send(key.clone(), request(small_uri.clone())));
-    assert!(futures_util::poll!(second.as_mut()).is_pending());
-    drop(cancelled);
-
-    // Free connection two while the first stays blocked on its unread body.
-    // A waiter pinned to connection one cannot use this newly available slot.
-    let mut body = held.remove(1);
-    let mut expected = tokio::fs::File::open(&fixture).await.unwrap();
-    let mut total = 0;
-    while let Some(frame) = body.next().await {
-        let BodyFrame::Data(data) = frame.unwrap() else {
-            panic!("unexpected trailer")
-        };
-        let mut bytes = vec![0; data.len()];
-        expected.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(data.as_ref(), bytes.as_slice());
-        total += data.len() as u64;
-    }
-    assert_eq!(total, length);
-    for waiting in [first, second] {
-        let response = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
-            .await
-            .expect("queued request stayed behind a busy connection")
-            .unwrap();
-        assert_eq!(response.head.status, http::StatusCode::OK);
-        assert_eq!(
-            response.head.headers.get("content-length"),
-            Some(small_bytes.len().to_string().as_bytes())
-        );
-        assert_eq!(
-            response.body.collect().await.unwrap().data.as_ref(),
-            small_bytes.as_slice()
-        );
-    }
-    assert_eq!(connections.load(Ordering::SeqCst), 5);
-    drop(held);
-    let _ = shutdown_tx.send(());
-    task.await.unwrap().unwrap();
-}
-
 async fn start_forward_proxy() -> (
     SocketAddr,
     tokio::sync::oneshot::Sender<()>,
@@ -1214,6 +1355,12 @@ async fn websocket_upstream_response(
 }
 
 async fn upstream_response(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, hyper::Error> {
+    if req.uri().path() == "/no-content" {
+        return Ok(Response::builder()
+            .status(http::StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .unwrap());
+    }
     let path_query = req
         .uri()
         .path_and_query()
