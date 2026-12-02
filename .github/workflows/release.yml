@@ -252,6 +252,11 @@ jobs:
       contents: read
       # Trusted publishing: crates.io trusts this workflow's OIDC token.
       id-token: write
+    env:
+      # While the CARGO_REGISTRY_TOKEN secret exists, publish with it.
+      # Delete the secret once every crate lists this workflow as a trusted
+      # publisher on crates.io.
+      HAS_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -263,11 +268,12 @@ jobs:
 
       - name: Authenticate with crates.io
         id: crates-io
+        if: env.HAS_REGISTRY_TOKEN != 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish crates
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-io.outputs.token }}
         run: |
           version="${RELEASE_TAG#v}"
           # Skip crates a previous attempt already published, so a retry

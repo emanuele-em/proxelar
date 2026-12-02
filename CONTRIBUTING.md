@@ -171,11 +171,12 @@ GitHub Release with the changelog section as its notes, and finally opens the
 Homebrew pull request and publishes the container image. A tag with a `-`, such
 as `v0.8.0-rc.1`, is a prerelease: it skips Homebrew and the `latest` image tag.
 
-Publishing uses crates.io
-[trusted publishing](https://crates.io/docs/trusted-publishing), so no registry
-token is stored in the repository. Each of the four crates must list this
-repository and the `release.yml` workflow as a trusted publisher in its
-crates.io settings.
+While the repository has a `CARGO_REGISTRY_TOKEN` secret, the workflow
+publishes with it. Without that secret it uses crates.io
+[trusted publishing](https://crates.io/docs/trusted-publishing), which needs no
+stored token: each of the four crates must list this repository and the
+`release.yml` workflow as a trusted publisher in its crates.io settings. Once
+they all do, delete the secret.
 
 ## Release recovery
 
