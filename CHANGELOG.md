@@ -25,6 +25,7 @@
 - Fixed `204 No Content` responses that carry `Content-Length: 0`, which some servers send, failing with `502 Bad Gateway`. Proxelar now forwards them without that field. A `204` with a nonzero `Content-Length` or with `Transfer-Encoding` is still rejected.
 - Fixed Linux queueing several megabytes of unsent response data in memory for each slow client: once 512 KiB is waiting to be sent to a client, the proxy waits for that client before writing more, and streamed responses are read from upstream only as fast as the client takes them.
 - Fixed a client whose upload broke off part way waiting up to 30 seconds for its `502`, while the origin kept waiting for the rest of the upload: the proxy now answers right away and closes the upstream HTTP/1 connection.
+- Fixed HTTP/1 requests waiting behind a slow download: when all five connections to a server are busy, a queued request now uses the first connection that frees up instead of waiting for one particular connection.
 
 ### Dependencies
 

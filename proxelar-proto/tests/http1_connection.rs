@@ -1060,6 +1060,144 @@ async fn pool_retries_concurrent_requests_that_were_queued_but_never_written() {
     assert_eq!(connections.load(Ordering::SeqCst), paths.len());
 }
 
+/// Read one request head from a scripted origin and return its target.
+async fn read_request_target(peer: &mut DuplexStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(peer.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    head.split_whitespace().nth(1).unwrap().to_owned()
+}
+
+/// Answer the next request on a scripted origin after checking its target.
+async fn answer_ok(peer: &mut DuplexStream, path: &str) {
+    assert_eq!(read_request_target(peer).await, path);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+}
+
+/// Open the per-origin maximum of connections and leave each one busy with
+/// a response whose body never arrives.
+async fn fill_pool_with_busy_connections(
+    pool: &Http1Pool<ControlledConnector>,
+    peers: &mut tokio::sync::mpsc::UnboundedReceiver<DuplexStream>,
+    key: &PoolKey,
+) -> (Vec<DuplexStream>, Vec<ProxyBody>) {
+    let mut origins = Vec::new();
+    let mut bodies = Vec::new();
+    // Five is the pool's per-origin connection limit.
+    for _ in 0..5 {
+        let sending = pool.send(
+            key.clone(),
+            request(Method::GET, "/busy", ProxyBody::empty()),
+        );
+        let origin = async {
+            let mut peer = peers.recv().await.unwrap();
+            assert_eq!(read_request_target(&mut peer).await, "/busy");
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            peer
+        };
+        let (response, peer) = tokio::join!(sending, origin);
+        origins.push(peer);
+        bodies.push(response.unwrap().body);
+    }
+    (origins, bodies)
+}
+
+#[tokio::test]
+async fn pool_waiters_use_whichever_busy_connection_frees_first() {
+    let (peers_tx, mut peers) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Http1Pool::new(
+        ControlledConnector { peers: peers_tx },
+        ConnectionConfig::default(),
+    );
+    let key = PoolKey {
+        destination: "example.test:80".into(),
+        tls: false,
+        outbound_route: None,
+    };
+    let (mut origins, mut bodies) = fill_pool_with_busy_connections(&pool, &mut peers, &key).await;
+
+    // Queue three requests behind the busy connections and cancel the middle
+    // one: it must not keep a place in any connection's queue.
+    let mut first = std::pin::pin!(pool.send(
+        key.clone(),
+        request(Method::GET, "/first", ProxyBody::empty())
+    ));
+    assert!(futures_util::poll!(first.as_mut()).is_pending());
+    let mut cancelled = Box::pin(pool.send(
+        key.clone(),
+        request(Method::GET, "/cancelled", ProxyBody::empty()),
+    ));
+    assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+    let mut second = std::pin::pin!(pool.send(
+        key.clone(),
+        request(Method::GET, "/second", ProxyBody::empty())
+    ));
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    drop(cancelled);
+    assert!(peers.try_recv().is_err(), "the pool exceeded its limit");
+
+    // Finish one response while the other four stay busy. Both queued
+    // requests must use that connection, in order, without a new one.
+    let freed = 3;
+    origins[freed].write_all(b"done").await.unwrap();
+    assert_eq!(bodies.remove(freed).collect().await.unwrap().data, "done");
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(first, answer_ok(&mut origins[freed], "/first"))
+    })
+    .await
+    .expect("queued request stayed behind a busy connection");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(second, answer_ok(&mut origins[freed], "/second"))
+    })
+    .await
+    .expect("second queued request stayed behind a busy connection");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+    assert!(peers.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn pool_waiter_reconnects_when_a_busy_connection_closes() {
+    let (peers_tx, mut peers) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Http1Pool::new(
+        ControlledConnector { peers: peers_tx },
+        ConnectionConfig::default(),
+    );
+    let key = PoolKey {
+        destination: "example.test:80".into(),
+        tls: false,
+        outbound_route: None,
+    };
+    let (mut origins, mut bodies) = fill_pool_with_busy_connections(&pool, &mut peers, &key).await;
+
+    let mut waiting = std::pin::pin!(pool.send(
+        key.clone(),
+        request(Method::GET, "/next", ProxyBody::empty())
+    ));
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    assert!(peers.try_recv().is_err(), "the pool exceeded its limit");
+
+    // The origin drops one connection mid-response. The queued request must
+    // take its place in the pool instead of waiting for the other four.
+    drop(origins.remove(3));
+    assert!(bodies.remove(3).collect().await.is_err());
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(waiting, async {
+            let mut peer = peers.recv().await.unwrap();
+            answer_ok(&mut peer, "/next").await;
+        })
+    })
+    .await
+    .expect("queued request waited on the remaining busy connections");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+}
+
 #[tokio::test]
 async fn reset_content_response_is_framed_and_keeps_connection_reusable() {
     #[derive(Clone)]

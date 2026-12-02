@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_core::Stream;
-use futures_util::StreamExt as _;
+use futures_util::{stream::FuturesUnordered, StreamExt as _};
 use http::{Method, StatusCode, Version};
 use tokio::io::{
     split, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf,
@@ -1179,7 +1179,6 @@ const MAX_CONNECTIONS_PER_KEY: usize = 5;
 
 struct PoolEntry {
     clients: Vec<Http1Client>,
-    next: usize,
     connect_lock: Arc<Mutex<()>>,
 }
 
@@ -1187,7 +1186,6 @@ impl Default for PoolEntry {
     fn default() -> Self {
         Self {
             clients: Vec::new(),
-            next: 0,
             connect_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -1201,7 +1199,7 @@ struct ClientReservation {
 
 enum PoolChoice {
     Reserved(ClientReservation),
-    Wait(Http1Client),
+    Wait(Vec<Http1Client>),
     Connect(Arc<Mutex<()>>),
 }
 
@@ -1239,8 +1237,30 @@ where
                     let outcome = client.send_reserved(request, reservation.permit).await;
                     (client, outcome, reservation.reused)
                 }
-                PoolChoice::Wait(client) => {
-                    let outcome = client.send_request_recoverable(request).await;
+                PoolChoice::Wait(clients) => {
+                    // A slow response must not pin a queued request to its
+                    // connection while another becomes idle. Wait on the
+                    // bounded per-origin set: semaphore queues wake only the
+                    // next waiter, rather than broadcasting to every request.
+                    let mut available: FuturesUnordered<_> = clients
+                        .into_iter()
+                        .map(|client| async move {
+                            let permit = Arc::clone(&client.availability).acquire_owned().await;
+                            (client, permit)
+                        })
+                        .collect();
+                    let Some((client, permit)) = available.next().await else {
+                        continue;
+                    };
+                    // Cancel the other reservations before sending. Dropping
+                    // this request also removes all its semaphore waiters and
+                    // returns any permit already assigned by a concurrent wake.
+                    drop(available);
+                    let Ok(permit) = permit else {
+                        self.remove_if_current(&key, &client).await;
+                        continue;
+                    };
+                    let outcome = client.send_reserved(request, permit).await;
                     (client, outcome, true)
                 }
                 PoolChoice::Connect(_) => unreachable!("acquire resolves connection choices"),
@@ -1354,7 +1374,5 @@ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
     if entry.clients.len() < MAX_CONNECTIONS_PER_KEY {
         return PoolChoice::Connect(Arc::clone(&entry.connect_lock));
     }
-    let client = entry.clients[entry.next % entry.clients.len()].clone();
-    entry.next = entry.next.wrapping_add(1);
-    PoolChoice::Wait(client)
+    PoolChoice::Wait(entry.clients.clone())
 }
