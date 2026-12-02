@@ -11,7 +11,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Variants are boxed to keep the enum size small.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProxyEvent {
-    /// A full request/response round-trip was captured.
+    /// A request finished or was cancelled; body metadata marks incomplete captures.
     RequestComplete {
         /// Monotonically increasing event identifier.
         id: u64,
@@ -19,6 +19,12 @@ pub enum ProxyEvent {
         request: Box<ProxiedRequest>,
         /// The captured response.
         response: Box<ProxiedResponse>,
+        /// The exchange ended before the proxy had a response to capture: the
+        /// client cancelled it (for example an HTTP/2 stream reset or a closed
+        /// connection), or the proxy abandoned it after an error. `response` is
+        /// then a synthetic, truncated `502 Bad Gateway`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancelled: bool,
     },
     /// A request is held pending a UI decision (intercept mode).
     ///

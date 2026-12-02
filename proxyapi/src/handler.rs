@@ -337,6 +337,7 @@ fn send_request_complete(
     id: u64,
     request: ProxiedRequest,
     response: ProxiedResponse,
+    cancelled: bool,
 ) {
     try_send_event(
         tx,
@@ -344,6 +345,7 @@ fn send_request_complete(
             id,
             request: Box::new(request),
             response: Box::new(response),
+            cancelled,
         },
     );
 }
@@ -504,9 +506,10 @@ fn failed_body_collection(
 
 /// Default handler that captures request/response pairs and emits [`ProxyEvent`]s.
 ///
+/// Cloning copies configuration and starts with no pending request.
+///
 /// When the `scripting` feature is enabled and a script engine is attached,
 /// Lua `on_request` / `on_response` hooks are called for every request/response.
-#[derive(Clone)]
 pub struct CapturingHandler {
     event_tx: mpsc::Sender<ProxyEvent>,
     captured_request: Option<CapturedRequest>,
@@ -518,6 +521,61 @@ pub struct CapturingHandler {
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     #[cfg(feature = "scripting")]
     script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
+}
+
+impl Clone for CapturingHandler {
+    fn clone(&self) -> Self {
+        // Proxy transports clone a handler for each new exchange. Copying an
+        // active ID would let either clone cancel or complete the other's flow.
+        Self {
+            event_tx: self.event_tx.clone(),
+            captured_request: None,
+            pending_id: None,
+            intercept: self.intercept.clone(),
+            body_capture_limit: self.body_capture_limit,
+            route_rules: self.route_rules.clone(),
+            #[cfg(feature = "scripting")]
+            script_engine: self.script_engine.clone(),
+        }
+    }
+}
+
+impl Drop for CapturingHandler {
+    fn drop(&mut self) {
+        let Some(id) = self.pending_id.take() else {
+            return;
+        };
+        if let Some(intercept) = &self.intercept {
+            // A reset while an interactive decision is pending must release its sender.
+            let _ = intercept.resolve(
+                id,
+                InterceptDecision::Block {
+                    status: 503,
+                    body: Bytes::new(),
+                },
+            );
+        }
+        let Some(request) = self.take_captured_request() else {
+            return;
+        };
+        // Reached when the exchange is dropped before a response took ownership
+        // of the request: a client cancel (an HTTP/2 RST_STREAM drops the service
+        // future even while it awaits the origin's headers) or an error path that
+        // returns without a response. Normal response and WebSocket paths take
+        // the request out first, so they never get here.
+        let response = ProxiedResponse::new_with_body_metadata(
+            http::StatusCode::BAD_GATEWAY,
+            request.version(),
+            HeaderBlock::new(),
+            Bytes::new(),
+            BodyMetadata {
+                truncated: true,
+                total_seen: 0,
+            },
+            now_millis(),
+        );
+        send_request_complete(&self.event_tx, id, request, response, true);
+    }
 }
 
 impl std::fmt::Debug for CapturingHandler {
@@ -888,12 +946,12 @@ impl CapturingHandler {
 
             match request {
                 CapturedRequest::Buffered(request) => {
-                    send_request_complete(&event_tx, id, request, response);
+                    send_request_complete(&event_tx, id, request, response, false);
                 }
                 request => {
                     tokio::spawn(async move {
                         let request = request.into_proxied_request_after_capture().await;
-                        send_request_complete(&event_tx, id, request, response);
+                        send_request_complete(&event_tx, id, request, response, false);
                     });
                 }
             }
@@ -1023,6 +1081,7 @@ impl CapturingHandler {
                 id,
                 request: Box::new(request),
                 response: Box::new(proxied_response),
+                cancelled: false,
             };
             self.send_event(event);
         }
@@ -1561,6 +1620,37 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn cloned_handler_does_not_own_the_original_pending_request() {
+        let (events, mut received) = mpsc::channel(10);
+        let mut handler = CapturingHandler::new(events);
+        let context = HttpContext::new(crate::ClientInfo::Ip("127.0.0.1:12345".parse().unwrap()));
+        let request = ProxyRequest::new(
+            RequestHead::new(
+                Method::GET,
+                "https://news.ycombinator.com/".parse().unwrap(),
+                Version::HTTP_11,
+                HeaderBlock::new(),
+            ),
+            ProxyBody::empty(),
+        );
+        let RequestOrResponse::Request(forwarded) = handler.handle_request(&context, request).await
+        else {
+            panic!("request should forward");
+        };
+        forwarded.body.collect().await.unwrap();
+        drop(handler.clone());
+        assert!(
+            received.try_recv().is_err(),
+            "a configuration clone cannot cancel the original exchange"
+        );
+        drop(handler);
+        let ProxyEvent::RequestComplete { cancelled, .. } = received.try_recv().unwrap() else {
+            panic!("missing cancellation");
+        };
+        assert!(cancelled);
+    }
+
     async fn body_bytes(response: Response<ProxyBody>) -> Bytes {
         response.into_body().collect().await.unwrap().to_bytes()
     }
@@ -1762,6 +1852,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 77);
                 assert_eq!(request.uri().path(), "/path");
@@ -1833,6 +1924,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 78);
                 assert_eq!(request.uri().path(), "/path");
@@ -1884,6 +1976,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 88);
                 assert_eq!(request.body().as_ref(), b"abcd");
@@ -1915,6 +2008,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 90);
                 assert_eq!(request.uri().path(), "/path");
@@ -1946,6 +2040,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 89);
                 assert_eq!(request.uri().path(), "/path");
@@ -1997,6 +2092,7 @@ mod tests {
                 id,
                 request,
                 response,
+                ..
             } => {
                 assert_eq!(id, 91);
                 assert_eq!(request.body().as_ref(), b"abcdef");
