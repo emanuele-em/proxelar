@@ -92,12 +92,17 @@ pub(crate) fn validate_response(
     status: StatusCode,
     version: Version,
     headers: &HeaderBlock,
+    allow_zero_length_204: bool,
 ) -> Result<HeaderSemantics, Http1Error> {
     validate_wire_lines(raw_head)?;
     validate_connection(headers, true)?;
     let semantics = validate_framing(version, headers)?;
     if (status.is_informational() || status == StatusCode::NO_CONTENT)
         && (semantics.content_length.is_some() || semantics.transfer_encoded)
+        && !(allow_zero_length_204
+            && status == StatusCode::NO_CONTENT
+            && semantics.content_length == Some(0)
+            && !semantics.transfer_encoded)
     {
         return Err(Http1Error::new(
             Http1ErrorKind::AmbiguousFraming,
