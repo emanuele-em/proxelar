@@ -23,6 +23,22 @@ pub enum InterceptDecision {
         headers: HeaderBlock,
         body: Bytes,
     },
+    /// Return a response with ordered headers and an in-memory body.
+    Respond {
+        status: u16,
+        headers: HeaderBlock,
+        body: Bytes,
+    },
+    /// Return a response with ordered headers and a streamed body.
+    ///
+    /// Completion reports the observed byte count and an empty, truncated
+    /// preview for nonempty bodies. The stream is neither buffered nor copied
+    /// into disk capture; its completion event has no `body_file`.
+    RespondStream {
+        status: u16,
+        headers: HeaderBlock,
+        body: crate::ProxyBody,
+    },
     /// Drop the request and return a synthetic response to the client.
     Block { status: u16, body: Bytes },
 }

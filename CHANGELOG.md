@@ -11,6 +11,8 @@
 
 ### New features
 
+- `InterceptDecision::Respond` and `RespondStream` return responses with ordered headers; streamed responses retain backpressure and emit completion metadata without buffering or recapturing their bodies.
+
 - `Proxy::with_body_capture_directory` and `CapturingHandler::with_body_capture_directory` stream response captures into anonymous temporary files with bounded memory. Completed files are available through `ProxyEvent::RequestComplete::body_file`.
 
 - **Serve your own listener:** `Proxy::serve_with_handler` serves a custom `HttpHandler` on a listener you bound yourself: a TCP listener, e.g. on an ephemeral port whose address you read back, or a Unix socket. Unix socket clients are identified by the credentials of their process (`ClientInfo::Unix`, `UnixClient`). See the `unix_socket` example in `proxyapi/examples/` (thanks @ajanon).

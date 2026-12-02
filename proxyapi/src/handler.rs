@@ -780,6 +780,34 @@ impl CapturingHandler {
                                     now_millis(),
                                 )));
                         }
+                        Ok(Ok(InterceptDecision::Respond {
+                            status,
+                            headers,
+                            body,
+                        })) => {
+                            self.intercepted_response(
+                                status,
+                                headers,
+                                body::full(body.clone()),
+                                Some(body),
+                            );
+                            return None;
+                        }
+                        Ok(Ok(InterceptDecision::RespondStream {
+                            status,
+                            headers,
+                            body,
+                        })) => {
+                            let mut response = self
+                                .intercepted_response(status, headers, body, None)
+                                .into_body();
+                            while let Some(frame) = response.next().await {
+                                if frame.is_err() {
+                                    break;
+                                }
+                            }
+                            return None;
+                        }
                         Ok(Ok(InterceptDecision::Block { status, body })) => {
                             let status_code = http::StatusCode::from_u16(status)
                                 .unwrap_or(http::StatusCode::BAD_GATEWAY);
@@ -841,6 +869,43 @@ impl CapturingHandler {
         preserve_headers(&mut parts.headers, &mut parts.extensions, headers)?;
         self.emit_response_snapshot(&parts, body.clone());
         Ok(Response::from_parts(parts, body::full(body)))
+    }
+
+    fn intercepted_response(
+        &mut self,
+        status: u16,
+        headers: HeaderBlock,
+        body: ProxyBody,
+        captured: Option<Bytes>,
+    ) -> Response<ProxyBody> {
+        let Ok(status) = http::StatusCode::from_u16(status) else {
+            tracing::warn!(status, "Invalid intercepted response status");
+            return self.synthetic_response(
+                http::StatusCode::BAD_GATEWAY,
+                http::HeaderMap::new(),
+                Bytes::from_static(b"Invalid intercepted response status"),
+            );
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        let (mut parts, body) = response.into_parts();
+        if let Err(error) = preserve_headers(&mut parts.headers, &mut parts.extensions, headers) {
+            tracing::warn!(%error, "Invalid intercepted response headers");
+            return self.synthetic_response(
+                http::StatusCode::BAD_GATEWAY,
+                http::HeaderMap::new(),
+                Bytes::from_static(b"Invalid intercepted response headers"),
+            );
+        }
+        if let Some(bytes) = captured {
+            self.emit_response_snapshot(&parts, bytes);
+            Response::from_parts(parts, body)
+        } else {
+            // The supplied stream may already be backed by a recorded file.
+            // Count delivered bytes and cancellation without buffering or
+            // spooling that response a second time. Omitted preview is expected.
+            self.stream_response_with_capture(parts, body, BodyCapture::new(Some(0)), false)
+        }
     }
 
     pub(crate) fn emit_synthetic_completion(
@@ -971,15 +1036,25 @@ impl CapturingHandler {
         parts: http::response::Parts,
         body: ProxyBody,
     ) -> Response<ProxyBody> {
-        let status = parts.status;
-        let version = parts.version;
-        let headers = ordered_headers(&parts.headers, &parts.extensions);
         // File creation can await the blocking pool. Keep request ownership on
         // the handler until then so cancellation still emits its completion.
         let response_capture = match &self.body_capture_directory {
             Some(directory) => BodyCapture::on_disk(self.body_capture_limit, directory).await,
             None => BodyCapture::new(self.body_capture_limit),
         };
+        self.stream_response_with_capture(parts, body, response_capture, true)
+    }
+
+    fn stream_response_with_capture(
+        &mut self,
+        parts: http::response::Parts,
+        body: ProxyBody,
+        response_capture: BodyCapture,
+        log_truncation: bool,
+    ) -> Response<ProxyBody> {
+        let status = parts.status;
+        let version = parts.version;
+        let headers = ordered_headers(&parts.headers, &parts.extensions);
         let request = self.take_captured_request_state();
         let id = self.pending_id.take().unwrap_or_else(next_id);
         let event_tx = self.event_tx_clone();
@@ -991,7 +1066,7 @@ impl CapturingHandler {
             };
 
             let response_snapshot = response_capture_for_body.snapshot();
-            if response_snapshot.file.is_none() {
+            if log_truncation && response_snapshot.file.is_none() {
                 log_truncated_capture("response", &response_snapshot);
             }
             let response = ProxiedResponse::new_with_body_metadata(
@@ -1463,6 +1538,27 @@ impl CapturingHandler {
                                 );
                             }
                             request_body.apply_modified_body(&hook_body, body);
+                        }
+                        Ok(Ok(InterceptDecision::Respond {
+                            status,
+                            headers,
+                            body,
+                        })) => {
+                            return CompatRequestOrResponse::Response(self.intercepted_response(
+                                status,
+                                headers,
+                                body::full(body.clone()),
+                                Some(body),
+                            ));
+                        }
+                        Ok(Ok(InterceptDecision::RespondStream {
+                            status,
+                            headers,
+                            body,
+                        })) => {
+                            return CompatRequestOrResponse::Response(
+                                self.intercepted_response(status, headers, body, None),
+                            );
                         }
                         Ok(Ok(InterceptDecision::Block { status, body })) => {
                             // Short-circuit: captured_request is already set above.
