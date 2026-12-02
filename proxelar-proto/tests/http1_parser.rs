@@ -236,6 +236,45 @@ fn validates_response_framing_without_requiring_host() {
     }
 }
 
+#[test]
+fn accepts_zero_length_204_responses_without_forwarding_the_length() {
+    for length in ["0", "00", "0, 0"] {
+        let wire = format!(
+            "HTTP/1.1 204 No Content\r\nContent-Length: {length}\r\nX-Keep: yes\r\n\r\nNEXT"
+        );
+        let parsed = response(wire.as_bytes());
+        assert_eq!(parsed.head.status, StatusCode::NO_CONTENT);
+        assert_eq!(parsed.head.headers.get("content-length"), None);
+        assert_eq!(parsed.head.headers.get("x-keep"), Some(b"yes".as_slice()));
+        assert_eq!(parsed.semantics.content_length, None);
+        assert!(!parsed.semantics.transfer_encoded);
+        assert_eq!(&wire.as_bytes()[parsed.consumed..], b"NEXT");
+        let mut outgoing = parsed.head;
+        outgoing.headers.add("Content-Length", "0").unwrap();
+        assert!(proxelar_proto::http1::encode_response_head(&outgoing).is_err());
+    }
+    for wire in [
+        "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 103 Early Hints\r\nContent-Length: 0\r\n\r\n",
+    ] {
+        assert!(
+            HeadParser::default()
+                .parse_response(wire.as_bytes())
+                .is_err(),
+            "{wire}"
+        );
+    }
+    let parsed =
+        request(b"POST / HTTP/1.1\r\nHost: news.ycombinator.com\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(
+        parsed.head.headers.get("content-length"),
+        Some(b"0".as_slice())
+    );
+    assert_eq!(parsed.semantics.content_length, Some(0));
+}
+
 proptest! {
     #[test]
     fn arbitrary_prefixes_never_panic_or_overconsume(input in proptest::collection::vec(any::<u8>(), 0..2048)) {
