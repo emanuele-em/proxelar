@@ -562,9 +562,11 @@ impl Drop for CapturingHandler {
         let Some(request) = self.take_captured_request() else {
             return;
         };
-        // HTTP/2 RST_STREAM drops the service future even while it awaits the
-        // origin's headers. Body capture does not exist yet in that interval.
-        // Normal response and WebSocket paths transfer ownership out first.
+        // Reached when the exchange is dropped before a response took ownership
+        // of the request: a client cancel (an HTTP/2 RST_STREAM drops the service
+        // future even while it awaits the origin's headers) or an error path that
+        // returns without a response. Normal response and WebSocket paths take
+        // the request out first, so they never get here.
         let response = ProxiedResponse::new_with_body_metadata(
             http::StatusCode::BAD_GATEWAY,
             request.version(),
@@ -739,90 +741,77 @@ impl CapturingHandler {
                     .clone()
                     .unwrap()
                     .into_proxied_request();
-                let rx = cfg.register(id);
-                if self
-                    .event_tx
-                    .try_send(ProxyEvent::RequestIntercepted {
-                        id,
-                        request: Box::new(snapshot),
-                    })
-                    .is_err()
-                {
-                    cfg.resolve(id, InterceptDecision::Forward);
-                    tracing::warn!("Event channel full, skipping intercept for replay id={id}");
-                } else {
-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
-                        Ok(Ok(InterceptDecision::Forward)) => {}
-                        Ok(Ok(InterceptDecision::Modified {
-                            method: m,
-                            uri: u,
-                            headers: h,
-                            body: b,
-                        })) => {
-                            if let Ok(m) = m.parse() {
-                                method = m;
-                            }
-                            if let Ok(u) = u.parse() {
-                                uri = u;
-                            }
-                            headers = h;
-                            if b != body_bytes {
-                                reconcile_edited_ordered_body_headers(&mut headers, &b);
-                            }
-                            body_bytes = b;
-                            self.captured_request =
-                                Some(CapturedRequest::buffered(ProxiedRequest::new(
-                                    method.clone(),
-                                    uri.clone(),
-                                    version,
-                                    headers.clone(),
-                                    body_bytes.clone(),
-                                    now_millis(),
-                                )));
+                match cfg.intercept(id, snapshot, &self.event_tx).await {
+                    Ok(InterceptDecision::Forward) => {}
+                    Ok(InterceptDecision::Modified {
+                        method: m,
+                        uri: u,
+                        headers: h,
+                        body: b,
+                    }) => {
+                        if let Ok(m) = m.parse() {
+                            method = m;
                         }
-                        Ok(Ok(InterceptDecision::Respond {
+                        if let Ok(u) = u.parse() {
+                            uri = u;
+                        }
+                        headers = h;
+                        if b != body_bytes {
+                            reconcile_edited_ordered_body_headers(&mut headers, &b);
+                        }
+                        body_bytes = b;
+                        self.captured_request =
+                            Some(CapturedRequest::buffered(ProxiedRequest::new(
+                                method.clone(),
+                                uri.clone(),
+                                version,
+                                headers.clone(),
+                                body_bytes.clone(),
+                                now_millis(),
+                            )));
+                    }
+                    Ok(InterceptDecision::Respond {
+                        status,
+                        headers,
+                        body,
+                    }) => {
+                        self.intercepted_response(
                             status,
                             headers,
-                            body,
-                        })) => {
-                            self.intercepted_response(
-                                status,
-                                headers,
-                                body::full(body.clone()),
-                                Some(body),
-                            );
-                            return None;
-                        }
-                        Ok(Ok(InterceptDecision::RespondStream {
-                            status,
-                            headers,
-                            body,
-                        })) => {
-                            let mut response = self
-                                .intercepted_response(status, headers, body, None)
-                                .into_body();
-                            while let Some(frame) = response.next().await {
-                                if frame.is_err() {
-                                    break;
-                                }
+                            body::full(body.clone()),
+                            Some(body),
+                        );
+                        return None;
+                    }
+                    Ok(InterceptDecision::RespondStream {
+                        status,
+                        headers,
+                        body,
+                    }) => {
+                        let mut response = self
+                            .intercepted_response(status, headers, body, None)
+                            .into_body();
+                        while let Some(frame) = response.next().await {
+                            if frame.is_err() {
+                                break;
                             }
-                            return None;
                         }
-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
-                            let status_code = http::StatusCode::from_u16(status)
-                                .unwrap_or(http::StatusCode::BAD_GATEWAY);
-                            let (parts, _) = Response::<()>::builder()
-                                .status(status_code)
-                                .body(())
-                                .unwrap()
-                                .into_parts();
-                            self.emit_captured_response(parts, body);
-                            return None;
-                        }
-                        _ => {
-                            tracing::warn!("Intercept timed out for replay id={id}");
-                            return None;
-                        }
+                        return None;
+                    }
+                    Ok(InterceptDecision::Block { status, body }) => {
+                        let status_code = http::StatusCode::from_u16(status)
+                            .unwrap_or(http::StatusCode::BAD_GATEWAY);
+                        let (parts, _) = Response::<()>::builder()
+                            .status(status_code)
+                            .body(())
+                            .unwrap()
+                            .into_parts();
+                        self.emit_captured_response(parts, body);
+                        return None;
+                    }
+                    _ => {
+                        tracing::warn!("Intercept timed out for replay id={id}");
+                        return None;
                     }
                 }
             }
@@ -878,7 +867,12 @@ impl CapturingHandler {
         body: ProxyBody,
         captured: Option<Bytes>,
     ) -> Response<ProxyBody> {
-        let Ok(status) = http::StatusCode::from_u16(status) else {
+        // A 1xx status cannot end an exchange: clients would keep waiting for
+        // the final response, or treat 101 as a protocol switch.
+        let Some(status) = http::StatusCode::from_u16(status)
+            .ok()
+            .filter(|status| !status.is_informational())
+        else {
             tracing::warn!(status, "Invalid intercepted response status");
             return self.synthetic_response(
                 http::StatusCode::BAD_GATEWAY,
@@ -1059,6 +1053,18 @@ impl CapturingHandler {
         let id = self.pending_id.take().unwrap_or_else(next_id);
         let event_tx = self.event_tx_clone();
         let response_capture_for_body = response_capture.clone();
+        let method = match &request {
+            Some(CapturedRequest::Buffered(request)) => request.method(),
+            Some(CapturedRequest::Streaming { method, .. }) => method,
+            None => &http::Method::GET,
+        };
+        // Serializers can finish HEAD and bodyless statuses without polling
+        // their body. Carry the same framing into capture's completion check.
+        let body = if proxelar_proto::response_body_is_forbidden(method, status) {
+            body.with_exact_length(0).with_trailer_hint(false)
+        } else {
+            body
+        };
 
         let body = body::capture(body, response_capture, move || {
             let Some(request) = request else {
@@ -1357,10 +1363,29 @@ impl CapturingHandler {
             BodyCollection::Exceeded { captured, body } => {
                 RequestBody::Streaming { captured, body }
             }
-            BodyCollection::Failed { captured, body } => {
-                let request = self
-                    .forward_request_from_body(parts, RequestBody::Streaming { captured, body });
-                return CompatRequestOrResponse::Request(request);
+            BodyCollection::Failed { captured, .. } => {
+                // Forwarding a truncated declared body leaves the origin waiting
+                // for bytes the client can no longer send, retaining both sockets.
+                let metadata = BodyMetadata {
+                    truncated: true,
+                    total_seen: captured.len(),
+                };
+                self.captured_request = Some(CapturedRequest::buffered(
+                    ProxiedRequest::new_with_body_metadata(
+                        parts.method,
+                        parts.uri,
+                        parts.version,
+                        ordered_headers(&parts.headers, &parts.extensions),
+                        captured,
+                        metadata,
+                        now_millis(),
+                    ),
+                ));
+                return CompatRequestOrResponse::Response(self.synthetic_response(
+                    http::StatusCode::BAD_REQUEST,
+                    http::HeaderMap::new(),
+                    Bytes::from_static(b"Incomplete request body"),
+                ));
             }
         };
 
@@ -1487,104 +1512,87 @@ impl CapturingHandler {
                     request_body.metadata(),
                     now_millis(),
                 );
-                // Register before sending the event so the UI can always resolve.
-                let rx = cfg.register(id);
-                let event = ProxyEvent::RequestIntercepted {
-                    id,
-                    request: Box::new(snapshot.clone()),
-                };
-                // Non-blocking send: if the channel is full, skip interception
-                // and fall through to normal forwarding so the request isn't lost.
-                if self.event_tx.try_send(event).is_err() {
-                    cfg.resolve(id, InterceptDecision::Forward);
-                    tracing::warn!("Event channel full, skipping intercept for id={id}");
-                } else {
-                    self.captured_request = Some(CapturedRequest::buffered(snapshot));
-
-                    match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
-                        Ok(Ok(InterceptDecision::Forward)) => {
-                            // Pass through unchanged — fall to the return below.
-                        }
-                        Ok(Ok(InterceptDecision::Modified {
-                            method,
-                            uri,
-                            headers,
-                            body,
-                        })) => {
-                            if let Ok(m) = method.parse() {
-                                parts.method = m;
-                            }
-                            if let Ok(u) = uri.parse() {
-                                parts.uri = u;
-                            }
-                            let hook_body = request_body.hook_bytes().clone();
-                            if let Err(error) =
-                                preserve_headers(&mut parts.headers, &mut parts.extensions, headers)
-                            {
-                                tracing::warn!(
-                                    "Edited request has invalid compatibility headers: {error}"
-                                );
-                                return CompatRequestOrResponse::Response(self.synthetic_response(
-                                    http::StatusCode::BAD_REQUEST,
-                                    http::HeaderMap::new(),
-                                    Bytes::from_static(b"Invalid edited headers"),
-                                ));
-                            }
-                            if body != hook_body {
-                                reconcile_edited_body_headers(&mut parts.headers, &body);
-                                synchronize_preserved_headers(
-                                    &parts.headers,
-                                    &mut parts.extensions,
-                                );
-                            }
-                            request_body.apply_modified_body(&hook_body, body);
-                        }
-                        Ok(Ok(InterceptDecision::Respond {
-                            status,
-                            headers,
-                            body,
-                        })) => {
-                            return CompatRequestOrResponse::Response(self.intercepted_response(
-                                status,
-                                headers,
-                                body::full(body.clone()),
-                                Some(body),
-                            ));
-                        }
-                        Ok(Ok(InterceptDecision::RespondStream {
-                            status,
-                            headers,
-                            body,
-                        })) => {
-                            return CompatRequestOrResponse::Response(
-                                self.intercepted_response(status, headers, body, None),
-                            );
-                        }
-                        Ok(Ok(InterceptDecision::Block { status, body })) => {
-                            // Short-circuit: captured_request is already set above.
-                            let status_code = http::StatusCode::from_u16(status)
-                                .unwrap_or(http::StatusCode::BAD_GATEWAY);
-                            return CompatRequestOrResponse::Response(self.synthetic_response(
-                                status_code,
-                                http::HeaderMap::new(),
-                                body,
-                            ));
-                        }
-                        _ => {
-                            // Timeout or sender dropped (intercept turned off):
-                            // return 504 so the client gets a clear error.
-                            tracing::warn!("Intercept timed out for id={id}, returning 504");
-                            return CompatRequestOrResponse::Response(self.synthetic_response(
-                                http::StatusCode::GATEWAY_TIMEOUT,
-                                http::HeaderMap::new(),
-                                Bytes::new(),
-                            ));
-                        }
+                self.captured_request = Some(CapturedRequest::buffered(snapshot.clone()));
+                match cfg.intercept(id, snapshot, &self.event_tx).await {
+                    Ok(InterceptDecision::Forward) => {
+                        // Pass through unchanged — fall to the return below.
                     }
-
-                    let req = self.forward_request_from_body(parts, request_body);
-                    return CompatRequestOrResponse::Request(req);
+                    Ok(InterceptDecision::Modified {
+                        method,
+                        uri,
+                        headers,
+                        body,
+                    }) => {
+                        if let Ok(m) = method.parse() {
+                            parts.method = m;
+                        }
+                        if let Ok(u) = uri.parse() {
+                            parts.uri = u;
+                        }
+                        let hook_body = request_body.hook_bytes().clone();
+                        if let Err(error) =
+                            preserve_headers(&mut parts.headers, &mut parts.extensions, headers)
+                        {
+                            tracing::warn!(
+                                "Edited request has invalid compatibility headers: {error}"
+                            );
+                            return CompatRequestOrResponse::Response(self.synthetic_response(
+                                http::StatusCode::BAD_REQUEST,
+                                http::HeaderMap::new(),
+                                Bytes::from_static(b"Invalid edited headers"),
+                            ));
+                        }
+                        if body != hook_body {
+                            reconcile_edited_body_headers(&mut parts.headers, &body);
+                            synchronize_preserved_headers(&parts.headers, &mut parts.extensions);
+                        }
+                        request_body.apply_modified_body(&hook_body, body);
+                    }
+                    Ok(InterceptDecision::Respond {
+                        status,
+                        headers,
+                        body,
+                    }) => {
+                        return CompatRequestOrResponse::Response(self.intercepted_response(
+                            status,
+                            headers,
+                            body::full(body.clone()),
+                            Some(body),
+                        ));
+                    }
+                    Ok(InterceptDecision::RespondStream {
+                        status,
+                        headers,
+                        body,
+                    }) => {
+                        return CompatRequestOrResponse::Response(
+                            self.intercepted_response(status, headers, body, None),
+                        );
+                    }
+                    Ok(InterceptDecision::Block { status, body }) => {
+                        // Short-circuit: captured_request is already set above.
+                        let status_code = http::StatusCode::from_u16(status)
+                            .unwrap_or(http::StatusCode::BAD_GATEWAY);
+                        return CompatRequestOrResponse::Response(self.synthetic_response(
+                            status_code,
+                            http::HeaderMap::new(),
+                            body,
+                        ));
+                    }
+                    _ => {
+                        // Timeout or sender dropped (intercept turned off):
+                        // return 504 so the client gets a clear error.
+                        tracing::warn!("Intercept timed out for id={id}, returning 504");
+                        return CompatRequestOrResponse::Response(self.synthetic_response(
+                            http::StatusCode::GATEWAY_TIMEOUT,
+                            http::HeaderMap::new(),
+                            Bytes::new(),
+                        ));
+                    }
                 }
+
+                let req = self.forward_request_from_body(parts, request_body);
+                return CompatRequestOrResponse::Request(req);
             }
         }
 
@@ -2164,12 +2172,15 @@ mod tests {
                 id,
                 request,
                 response,
+                cancelled,
                 ..
             } => {
                 assert_eq!(id, 90);
                 assert_eq!(request.uri().path(), "/path");
                 assert_eq!(response.status(), StatusCode::OK);
                 assert!(response.body().is_empty());
+                assert!(response.body_metadata().truncated);
+                assert!(cancelled);
             }
             other => panic!("expected RequestComplete, got {other:?}"),
         }

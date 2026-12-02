@@ -1,9 +1,15 @@
 use bytes::Bytes;
-use proxyapi_models::HeaderBlock;
+use proxyapi_models::{HeaderBlock, ProxiedRequest};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+
+type InterceptHandler = dyn Fn(u64, ProxiedRequest) -> Pin<Box<dyn Future<Output = InterceptDecision> + Send>>
+    + Send
+    + Sync;
 
 /// Map of pending intercepted requests awaiting a UI decision.
 ///
@@ -13,6 +19,10 @@ use tokio::sync::oneshot;
 type PendingMap = Mutex<HashMap<u64, oneshot::Sender<InterceptDecision>>>;
 
 /// The UI's decision for a paused request.
+///
+/// New decisions may be added in minor releases, so a `match` on it outside
+/// this crate needs a wildcard arm.
+#[non_exhaustive]
 pub enum InterceptDecision {
     /// Forward the request as captured (or as modified by the UI).
     Forward,
@@ -23,17 +33,28 @@ pub enum InterceptDecision {
         headers: HeaderBlock,
         body: Bytes,
     },
-    /// Return a response with ordered headers and an in-memory body.
+    /// Answer the request without contacting the server, with a final status,
+    /// ordered headers and an in-memory body.
+    ///
+    /// A status outside `200..=999` is answered with `502 Bad Gateway`, as are
+    /// headers that cannot be represented. HTTP/1 framing (`Content-Length` or
+    /// chunked `Transfer-Encoding`) is set from the body; a `Content-Length`
+    /// you pass must match the body, since HTTP/2 sends it as given.
+    /// The completion event captures the whole body.
     Respond {
         status: u16,
         headers: HeaderBlock,
         body: Bytes,
     },
-    /// Return a response with ordered headers and a streamed body.
+    /// Answer the request like [`Respond`](Self::Respond), streaming the body
+    /// to the client as it reads it, for example from a file.
     ///
-    /// Completion reports the observed byte count and an empty, truncated
-    /// preview for nonempty bodies. The stream is neither buffered nor copied
-    /// into disk capture; its completion event has no `body_file`.
+    /// Give the body an exact length (`ProxyBody::with_exact_length`) to send
+    /// a `Content-Length`; otherwise HTTP/1.1 clients receive it chunked.
+    /// The stream is neither buffered nor copied into the capture, so the
+    /// completion event records the number of bytes sent (`total_seen`) with an
+    /// empty body marked truncated, and has no `body_file`. It is marked
+    /// `cancelled` if the client stops reading early.
     RespondStream {
         status: u16,
         headers: HeaderBlock,
@@ -50,6 +71,7 @@ pub enum InterceptDecision {
 pub struct InterceptConfig {
     enabled: Arc<AtomicBool>,
     pending: PendingMap,
+    handler: Option<Box<InterceptHandler>>,
 }
 
 impl InterceptConfig {
@@ -58,7 +80,54 @@ impl InterceptConfig {
         Arc::new(Self {
             enabled: Arc::new(AtomicBool::new(false)),
             pending: Mutex::new(HashMap::new()),
+            handler: None,
         })
+    }
+
+    /// Decide intercepted requests with an async callback in the request task.
+    ///
+    /// The callback starts enabled and replaces interactive UI decisions. It
+    /// receives the ID used by completion events. Cancelling the request drops
+    /// the callback future, including any pending policy or filesystem lookup.
+    pub fn with_handler<F, Fut>(handler: F) -> Arc<Self>
+    where
+        F: Fn(u64, ProxiedRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = InterceptDecision> + Send + 'static,
+    {
+        Arc::new(Self {
+            enabled: Arc::new(AtomicBool::new(true)),
+            pending: Mutex::new(HashMap::new()),
+            handler: Some(Box::new(move |id, request| Box::pin(handler(id, request)))),
+        })
+    }
+
+    pub(crate) async fn intercept(
+        &self,
+        id: u64,
+        request: ProxiedRequest,
+        events: &mpsc::Sender<crate::ProxyEvent>,
+    ) -> Result<InterceptDecision, ()> {
+        if let Some(handler) = &self.handler {
+            return Ok(handler(id, request).await);
+        }
+        // Interactive callers must be able to resolve the ID as soon as they
+        // receive the event. Preserve their existing pass-through on overflow.
+        let receiver = self.register(id);
+        if events
+            .try_send(crate::ProxyEvent::RequestIntercepted {
+                id,
+                request: Box::new(request),
+            })
+            .is_err()
+        {
+            self.resolve(id, InterceptDecision::Forward);
+            tracing::warn!("Event channel full, skipping intercept for id={id}");
+            return Ok(InterceptDecision::Forward);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(300), receiver).await {
+            Ok(Ok(decision)) => Ok(decision),
+            _ => Err(()),
+        }
     }
 
     /// Returns `true` if intercept mode is currently enabled.
@@ -69,7 +138,7 @@ impl InterceptConfig {
 
     /// Enable or disable intercept mode.
     ///
-    /// When disabling, all currently pending requests are forwarded immediately
+    /// When disabling, all currently pending UI decisions are forwarded immediately
     /// so clients do not hang.
     pub fn set_enabled(&self, v: bool) {
         let prev = self.enabled.swap(v, Ordering::SeqCst);
@@ -80,7 +149,7 @@ impl InterceptConfig {
 
     /// Toggle intercept on/off. Returns the new state.
     ///
-    /// When toggling **off**, all pending requests are forwarded immediately.
+    /// When toggling **off**, all pending UI decisions are forwarded immediately.
     pub fn toggle(&self) -> bool {
         // fetch_xor flips the bit atomically; SeqCst ensures the pending-map
         // drain happens after all handlers have observed the new value.
