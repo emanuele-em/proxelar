@@ -190,7 +190,7 @@ impl Listener {
         match self {
             Self::Tcp(listener) => {
                 let (stream, address) = listener.accept().await?;
-                configure_client_stream(&stream)?;
+                disable_nagle(&stream);
                 Ok((ClientStream::Tcp(stream), ClientInfo::Ip(address)))
             }
             #[cfg(unix)]
@@ -726,17 +726,23 @@ fn reverse_listener_plan(scheme: &str) -> Result<ReverseListenerPlan, Error> {
     }
 }
 
-fn configure_client_stream(stream: &TcpStream) -> std::io::Result<()> {
-    // Headers and body chunks can arrive in separate writes. A ready small
-    // chunk should not wait for acknowledgment of the preceding header write.
-    stream.set_nodelay(true)
+/// Turn off Nagle's algorithm on a proxied TCP socket.
+///
+/// The proxy writes heads, body chunks and tunnel handshakes as separate
+/// writes; with Nagle on, a small write that is already ready waits for the
+/// acknowledgment of the previous one. This is a latency setting only, so a
+/// failure is logged and the connection is still served.
+pub(super) fn disable_nagle(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!("Failed to disable Nagle's algorithm: {error}");
+    }
 }
 
 async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(listener) => {
             let (stream, address) = listener.accept().await?;
-            configure_client_stream(&stream)?;
+            disable_nagle(&stream);
             Ok((stream, address))
         }
         None => std::future::pending().await,
