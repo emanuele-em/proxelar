@@ -37,6 +37,52 @@ async fn test_gen_server_config_creates_cert() {
 }
 
 #[tokio::test]
+async fn tls_handshake_includes_the_ca_for_public_key_pinning() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    install_crypto_provider();
+    let directory = tempfile::tempdir().unwrap();
+    let ssl = Ssl::load_or_generate(directory.path()).unwrap();
+    let root = CertificateDer::from_pem_slice(&ssl.ca_cert_pem()).unwrap();
+    let authority: Authority = "news.ycombinator.com:443".parse().unwrap();
+    let server_config = ssl.gen_server_config(&authority).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut tls = tokio_rustls::TlsAcceptor::from(server_config)
+            .accept(socket)
+            .await
+            .unwrap();
+        let mut received = [0];
+        tls.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, [1]);
+    });
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root.clone()).unwrap();
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client_config))
+        .connect(
+            ServerName::try_from("news.ycombinator.com").unwrap(),
+            socket,
+        )
+        .await
+        .unwrap();
+    let certificates = tls.get_ref().1.peer_certificates().unwrap();
+    // A client checking a CA public-key pin can inspect only certificates sent
+    // by the server. Trusting the root locally does not put it in this list.
+    assert_eq!(certificates.len(), 2);
+    assert_eq!(certificates[1], root);
+    tls.write_all(&[1]).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn test_cert_caching() {
     install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
