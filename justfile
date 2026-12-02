@@ -67,8 +67,18 @@ check: lint build build-no-default-features test test-no-default-features packag
 coverage-setup:
     cargo install cargo-llvm-cov --locked
 
+# Remove test binaries left by earlier coverage runs. Cargo keeps them under
+# build/<package>/, which `cargo llvm-cov clean` does not clear, and a stale
+# binary is reported with every line uncovered.
+coverage-clean:
+    cargo llvm-cov clean --workspace
+    rm -rf target/llvm-cov-target/debug/build/proxelar \
+        target/llvm-cov-target/debug/build/proxelar-proto \
+        target/llvm-cov-target/debug/build/proxyapi \
+        target/llvm-cov-target/debug/build/proxyapi_models
+
 # Workspace coverage gate matching CI (80%+ line coverage)
-coverage:
+coverage: coverage-clean
     cargo llvm-cov --workspace --all-features --locked \
         --ignore-filename-regex '(^|/)(tests|target)/' \
         --fail-under-lines {{ coverage_min_lines }}
@@ -80,7 +90,7 @@ coverage-check: coverage
         --fail-under-lines {{ core_coverage_target_lines }}
 
 # Browsable HTML coverage report
-coverage-html:
+coverage-html: coverage-clean
     cargo llvm-cov --workspace --all-features --locked --html \
         --ignore-filename-regex '(^|/)(tests|target)/'
 
