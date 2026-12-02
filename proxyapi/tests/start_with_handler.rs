@@ -647,6 +647,10 @@ async fn start_proxy_with_handler<H: HttpHandler>(
     let proxy = Proxy::new(config);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
+        // The proxy binds before it loads its CA, so the caller can connect
+        // and return while the CA is still being written: keep the directory
+        // until the proxy stops.
+        let _ca_dir = ca_dir;
         proxy
             .start_with_handler(handler, async {
                 shutdown_rx.await.ok();
