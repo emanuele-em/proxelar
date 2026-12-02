@@ -69,12 +69,19 @@ To check test coverage locally, install `cargo-llvm-cov` and run the same worksp
 
 ```bash
 cargo install cargo-llvm-cov --locked
+cargo llvm-cov clean --workspace
+rm -rf target/llvm-cov-target/debug/build/proxelar \
+  target/llvm-cov-target/debug/build/proxelar-proto \
+  target/llvm-cov-target/debug/build/proxyapi \
+  target/llvm-cov-target/debug/build/proxyapi_models
 cargo llvm-cov --workspace --all-features --locked \
   --ignore-filename-regex '(^|/)(tests|target)/' \
   --fail-under-lines 80
 ```
 
-For a browsable report:
+Clean before every measurement, as above (`just coverage-clean` does the same). Cargo keeps test binaries under `target/llvm-cov-target/debug/build/<package>/`, which `cargo llvm-cov clean` does not remove. A binary left by an earlier run with other features or another toolchain has no profile data, so the report counts its lines as uncovered and the percentages drop well below what CI measures.
+
+For a browsable report (after cleaning):
 
 ```bash
 cargo llvm-cov --workspace --all-features --locked --html \
@@ -93,7 +100,7 @@ The production coverage target is:
 
 The workspace and `proxyapi` targets are hard CI gates in `.github/workflows/autofix.yml`. Raise these thresholds only after adding durable tests that keep the new gate stable across platforms and feature combinations.
 
-To check the target gates locally:
+To check the target gates locally (after cleaning as above, or with `just coverage-check`):
 
 ```bash
 cargo llvm-cov --workspace --all-features --locked \

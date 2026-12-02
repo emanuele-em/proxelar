@@ -21,6 +21,7 @@ http3 = ["dep:boring", "dep:quiche", "moka/sync"]
 vendored-lua = ["mlua?/vendored"]
 
 [dependencies]
+tempfile = "3"
 mlua = { version = "0.12", features = ["lua54", "send"], optional = true }
 semver = { version = "1", features = ["serde"], optional = true }
 sha2 = { version = "0.11", optional = true }
@@ -61,7 +62,7 @@ proxelar-proto = { version = "0.7.0", path = "../proxelar-proto" }
 quiche = { version = "0.30.0", optional = true }
 boring = { version = "5.2", optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
@@ -71,7 +72,6 @@ hyper-util = { version = "0.1", features = ["tokio", "http1", "http2"] }
 http-body-util = "0.1"
 reqwest = { version = "0.13", features = ["rustls"] }
 rustls = { version = "0.23.46", features = ["ring"] }
-tempfile = "3"
 stats_alloc = "0.1"
 
 [[bench]]

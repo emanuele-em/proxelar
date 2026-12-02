@@ -115,8 +115,7 @@ impl Service<Uri> for OutboundConnector {
             match connector {
                 Self::Direct => {
                     let stream = TcpStream::connect(authority.as_str()).await?;
-                    // Streamed requests may write headers and body separately.
-                    stream.set_nodelay(true)?;
+                    super::disable_nagle(&stream);
                     Ok(Rewind::new(stream))
                 }
                 Self::Http(proxy) => connect_http_proxy(proxy, authority).await,
@@ -135,8 +134,7 @@ async fn connect_http_proxy(
         .authority()
         .ok_or_else(|| invalid_input("HTTP proxy has no authority"))?;
     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
-    // Tunnel handshake writes should not wait for Nagle's acknowledgment delay.
-    stream.set_nodelay(true)?;
+    super::disable_nagle(&stream);
     let mut request = format!(
         "CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\nProxy-Connection: keep-alive\r\n"
     );
@@ -201,7 +199,7 @@ async fn connect_socks5_proxy(
         .authority()
         .ok_or_else(|| invalid_input("SOCKS5 proxy has no authority"))?;
     let mut stream = TcpStream::connect(proxy_authority.as_str()).await?;
-    stream.set_nodelay(true)?;
+    super::disable_nagle(&stream);
     let authenticated = proxy.username.is_some();
     if authenticated {
         stream.write_all(&[5, 2, 0, 2]).await?;
