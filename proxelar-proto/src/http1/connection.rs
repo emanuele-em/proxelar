@@ -744,8 +744,16 @@ async fn run_client(
             tokio::select! {
                 result = read_head.as_mut() => result,
                 result = write_request.as_mut() => {
-                    write_result = Some(result);
-                    read_head.await
+                    match result {
+                        Ok(()) => {
+                            write_result = Some(Ok(()));
+                            read_head.await
+                        }
+                        // A failed upload cannot complete the origin's request.
+                        // Waiting for its response would retain both sockets
+                        // until the response-header deadline despite that error.
+                        Err(error) => Err(error),
+                    }
                 }
             }
         };

@@ -20,6 +20,95 @@ use tokio_tungstenite::WebSocketStream;
 const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
+async fn interrupted_streaming_upload_closes_the_origin_connection() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let addr = reserve_loopback_addr().await;
+    let directory = tempfile::tempdir().unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel(100);
+    let intercept = proxyapi::InterceptConfig::new();
+    intercept.set_enabled(true);
+    let proxy = Proxy::new(ProxyConfig {
+        addr,
+        mode: ProxyMode::Forward,
+        event_tx,
+        ca_dir: directory.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: Some(intercept.clone()),
+        body_capture_limit: Some(1024),
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(proxy.start(async {
+        shutdown_rx.await.ok();
+    }));
+    wait_for_tcp(addr).await.unwrap();
+
+    let fixture = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+    let prefix = &fixture[..64 * 1024];
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(format!(
+        "POST http://{origin_addr}/upload HTTP/1.1\r\nHost: {origin_addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        fixture.len() + 4096,
+    ).as_bytes()).await.unwrap();
+    client.write_all(prefix).await.unwrap();
+    let ProxyEvent::RequestIntercepted { id, request } =
+        tokio::time::timeout(EVENT_TIMEOUT, event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected intercepted upload");
+    };
+    assert_eq!(request.body().as_ref(), &prefix[..1024]);
+    assert!(request.body_metadata().truncated);
+    assert!(intercept.resolve(id, proxyapi::InterceptDecision::Forward));
+
+    let (mut upstream, _) = tokio::time::timeout(EVENT_TIMEOUT, origin.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read_headers(&mut upstream)
+        .await
+        .starts_with("POST /upload HTTP/1.1"));
+    // Wait for upload bytes to reach the origin before closing the client. This
+    // exercises the streaming path rather than rejecting a buffered prefix.
+    let mut first = [0u8; 1];
+    tokio::time::timeout(EVENT_TIMEOUT, upstream.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let mut remaining = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        upstream.read_to_end(&mut remaining),
+    )
+    .await
+    .expect("failed upload left the origin waiting for response headers")
+    .unwrap();
+    assert!(remaining.len() >= prefix.len() - 1);
+    let response = read_to_string_until_eof(&mut client).await;
+    assert!(
+        response.starts_with("HTTP/1.1 502 Bad Gateway"),
+        "{response}"
+    );
+    let ProxyEvent::RequestComplete {
+        request, response, ..
+    } = recv_request_complete(&mut event_rx).await
+    else {
+        unreachable!()
+    };
+    assert!(request.body_metadata().truncated);
+    assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+    shutdown_tx.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn test_forward_proxy_starts_and_shuts_down() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
