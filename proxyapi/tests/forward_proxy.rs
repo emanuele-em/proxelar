@@ -1415,6 +1415,16 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
             assert!(!cancelled);
             assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
             assert_eq!(response.body().as_ref(), b"Bad Gateway");
+            let diagnostic =
+                std::str::from_utf8(response.headers().get("x-proxelar-proxy-error").unwrap())
+                    .unwrap();
+            assert!(
+                diagnostic
+                    .to_ascii_lowercase()
+                    .contains("connection refused"),
+                "{diagnostic}"
+            );
+            assert_response_header(&raw_response, "x-proxelar-proxy-error", diagnostic);
         }
         other => panic!("expected RequestComplete event, got {other:?}"),
     }

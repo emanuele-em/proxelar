@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Generated error responses include `x-proxelar-proxy-error` with the underlying error text when available, so clients can distinguish proxy failures from upstream error responses and inspect their cause.
+
 ## [0.8.0] - 2026-12-02
 
 ### New features
