@@ -73,6 +73,7 @@ pub(crate) enum DnsTransport {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DnsConfig {
     pub upstream: SocketAddr,
     pub overrides: HashMap<DnsName, IpAddr>,
