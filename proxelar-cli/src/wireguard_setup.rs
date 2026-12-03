@@ -10,7 +10,7 @@ use qrcode::{
 const QUIET_ZONE: usize = 4;
 
 #[derive(Clone)]
-pub(crate) struct WireGuardSetup {
+pub struct WireGuardSetup {
     profile_name: String,
     config_path: PathBuf,
     terminal_lines: Vec<String>,
@@ -18,7 +18,7 @@ pub(crate) struct WireGuardSetup {
 }
 
 impl WireGuardSetup {
-    pub(crate) fn from_config(config_path: &Path) -> io::Result<Self> {
+    pub fn from_config(config_path: &Path) -> io::Result<Self> {
         let config = std::fs::read(config_path)?;
         let profile_name = config_path
             .file_stem()
@@ -28,7 +28,7 @@ impl WireGuardSetup {
         Self::from_bytes(profile_name, config_path.to_owned(), &config)
     }
 
-    pub(crate) fn from_bytes(
+    pub fn from_bytes(
         profile_name: String,
         config_path: PathBuf,
         config: &[u8],
@@ -57,19 +57,19 @@ impl WireGuardSetup {
         })
     }
 
-    pub(crate) fn profile_name(&self) -> &str {
+    pub fn profile_name(&self) -> &str {
         &self.profile_name
     }
 
-    pub(crate) fn config_path(&self) -> &Path {
+    pub fn config_path(&self) -> &Path {
         &self.config_path
     }
 
-    pub(crate) fn terminal_lines(&self) -> &[String] {
+    pub fn terminal_lines(&self) -> &[String] {
         &self.terminal_lines
     }
 
-    pub(crate) fn svg(&self) -> &str {
+    pub fn svg(&self) -> &str {
         &self.svg
     }
 }

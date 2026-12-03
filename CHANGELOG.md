@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+- Expose the existing TUI through `proxelar::tui::run` so applications using `proxyapi` can inspect, intercept and replay their own proxy traffic. The traffic table uses the observed body size for disk captures and bounded previews.
+
 ## [0.8.0] - 2026-12-02
 
 ### New features

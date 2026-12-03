@@ -3,8 +3,10 @@ mod ca_dir;
 mod cli;
 mod config;
 mod interface;
-mod theme;
-mod wireguard_setup;
+use proxelar::{theme, tui, wireguard_setup};
+
+#[cfg(test)]
+mod test_support;
 
 use clap::Parser;
 #[cfg(feature = "scripting")]
@@ -221,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interface::terminal::run(event_rx, args.quiet, wireguard_setup, cancel.clone()).await
         }
         Interface::Tui => {
-            interface::tui::run(
+            if let Err(error) = tui::run(
                 event_rx,
                 Arc::clone(&intercept),
                 replay_tx,
@@ -230,6 +232,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 theme,
             )
             .await
+            {
+                eprintln!("TUI error: {error}");
+            }
         }
         Interface::Gui | Interface::Api => {
             let open_browser = matches!(args.interface, Interface::Gui);

@@ -101,7 +101,16 @@ impl InterceptConfig {
         })
     }
 
-    pub(crate) async fn intercept(
+    /// Await a callback or interactive decision for this request.
+    ///
+    /// Call when [`Self::is_enabled`] is true. This lets an application compose
+    /// interactive inspection with its own interception callback while keeping
+    /// UI toggles independent of that callback. Interactive requests are sent
+    /// through the same event channel used by the TUI.
+    ///
+    /// # Errors
+    /// Returns `Err(())` if the decision sender closes or the decision times out.
+    pub async fn intercept(
         &self,
         id: u64,
         request: ProxiedRequest,

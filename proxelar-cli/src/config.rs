@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn system_theme_uses_theme_dark_or_theme_light() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = Path::new("/nonexistent");
         let config = AppConfig {
             theme: Some("system".to_string()),
@@ -226,7 +226,7 @@ mod tests {
     /// pick different colors on top of that.
     #[test]
     fn system_without_dark_light_config_is_appearance_independent() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = Path::new("/nonexistent");
         let config = AppConfig {
             theme: Some("system".to_string()),
@@ -249,7 +249,7 @@ mod tests {
     /// actually change; everything else still inherits `Theme::default()`.
     #[test]
     fn theme_dark_only_overrides_specified_colors() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = std::env::temp_dir().join(format!(
             "proxelar-test-partial-dark-{}-{}",
             std::process::id(),
