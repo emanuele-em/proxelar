@@ -227,7 +227,7 @@ async fn reverse_proxy_forwards_h2c_post_and_emits_http2_capture() {
 #[tokio::test]
 async fn reverse_proxy_returns_502_when_target_is_unreachable() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let proxy_addr = reserve_loopback_addr().await;
     let ca_dir = tempfile::tempdir().unwrap();
 
@@ -910,7 +910,7 @@ async fn reverse_proxy_lua_short_circuit_emits_request_complete() {
     use std::io::Write;
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let proxy_addr = reserve_loopback_addr().await;
     let ca_dir = tempfile::tempdir().unwrap();
     let mut script = tempfile::NamedTempFile::new().unwrap();
@@ -989,6 +989,28 @@ async fn reverse_proxy_lua_short_circuit_emits_request_complete() {
 
     let _ = shutdown_tx.send(());
     assert!(handle.await.unwrap().is_ok());
+}
+
+/// Returns a loopback address with no listener, for tests whose upstream
+/// connection must be refused.
+///
+/// A port freed right after probing can be taken by another test binding port
+/// 0 in parallel, which then answers in place of the refused upstream. These
+/// ports come from 20000-29999, below the ranges `bind(0)` draws from on Linux
+/// (32768 and up), macOS and Windows (49152 and up), and each call gets a
+/// different one. Ports something already holds are skipped.
+fn refused_loopback_addr() -> SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let start = std::process::id() % 10_000;
+    for _ in 0..10_000 {
+        let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (start + offset) % 10_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+    panic!("no free loopback port between 20000 and 29999");
 }
 
 async fn reserve_loopback_addr() -> SocketAddr {

@@ -1388,7 +1388,7 @@ async fn forward_proxy_serves_certificate_page_for_direct_and_proxelar_requests(
 #[tokio::test]
 async fn forward_proxy_returns_502_when_upstream_connection_fails() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
     let raw_response = send_raw_request(
@@ -1427,7 +1427,7 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
 async fn forward_proxy_connect_plain_http_requires_host_header() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
 
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
     stream
@@ -1503,7 +1503,7 @@ async fn forward_proxy_connect_unknown_protocol_tunnels_raw_bytes() {
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_serves_cert_page_inside_tunnel() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
 
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
@@ -1534,7 +1534,7 @@ async fn forward_proxy_connect_plain_http_serves_cert_page_inside_tunnel() {
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_returns_502_when_upstream_fails() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
     let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
@@ -1616,7 +1616,7 @@ async fn forward_proxy_replays_captured_request_through_proxy_loop() {
 #[tokio::test]
 async fn forward_proxy_replay_failure_emits_request_complete() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let unused_upstream = reserve_loopback_addr().await;
+    let unused_upstream = refused_loopback_addr();
     let (_proxy_addr, shutdown_tx, handle, mut event_rx, replay_tx, _ca_dir) =
         start_forward_proxy_with_replay().await;
 
@@ -1889,6 +1889,28 @@ async fn start_forward_proxy_with_replay() -> (
     wait_for_tcp(proxy_addr).await.unwrap();
 
     (proxy_addr, shutdown_tx, handle, event_rx, replay_tx, ca_dir)
+}
+
+/// Returns a loopback address with no listener, for tests whose upstream
+/// connection must be refused.
+///
+/// A port freed right after probing can be taken by another test binding port
+/// 0 in parallel, which then answers in place of the refused upstream. These
+/// ports come from 20000-29999, below the ranges `bind(0)` draws from on Linux
+/// (32768 and up), macOS and Windows (49152 and up), and each call gets a
+/// different one. Ports something already holds are skipped.
+fn refused_loopback_addr() -> SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let start = std::process::id() % 10_000;
+    for _ in 0..10_000 {
+        let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (start + offset) % 10_000;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+    panic!("no free loopback port between 20000 and 29999");
 }
 
 async fn reserve_loopback_addr() -> SocketAddr {
