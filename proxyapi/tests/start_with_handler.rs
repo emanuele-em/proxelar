@@ -22,11 +22,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
+mod support;
+use support::isolated_loopback_addr;
+
 #[tokio::test]
 async fn test_start_with_handler_starts_and_shuts_down() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let addr = reserve_loopback_addr().await;
+    let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
 
     let (event_tx, _event_rx) = mpsc::channel(64);
@@ -157,7 +160,7 @@ async fn test_start_with_handler_request_mutation_reaches_upstream() {
 async fn test_start_with_handler_rejects_reverse_mode() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let addr = reserve_loopback_addr().await;
+    let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
     let (event_tx, _event_rx) = mpsc::channel(64);
     let config = ProxyConfig {
@@ -184,7 +187,7 @@ async fn test_start_with_handler_rejects_reverse_mode() {
 async fn test_start_with_handler_rejects_route_rules() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let addr = reserve_loopback_addr().await;
+    let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
     let (event_tx, _event_rx) = mpsc::channel(64);
     let config = ProxyConfig {
@@ -628,7 +631,7 @@ async fn start_proxy_with_handler<H: HttpHandler>(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), proxyapi::Error>>,
 ) {
-    let proxy_addr = reserve_loopback_addr().await;
+    let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
     let (event_tx, _event_rx) = mpsc::channel::<proxyapi::ProxyEvent>(100);
     let config = ProxyConfig {
@@ -759,13 +762,6 @@ async fn read_headers<S: AsyncRead + Unpin>(stream: &mut S) -> String {
     }
 
     String::from_utf8(bytes).unwrap()
-}
-
-async fn reserve_loopback_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    addr
 }
 
 async fn wait_for_tcp(addr: SocketAddr) -> Result<(), std::io::Error> {
