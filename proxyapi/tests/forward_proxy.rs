@@ -1389,6 +1389,12 @@ async fn forward_proxy_serves_certificate_page_for_direct_and_proxelar_requests(
 async fn forward_proxy_returns_502_when_upstream_connection_fails() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let unused_upstream = reserve_loopback_addr().await;
+    // Compare the OS's actual diagnostic: Windows and Unix describe the same
+    // refused connection differently, and the proxy must preserve either one.
+    let expected_error = TcpStream::connect(unused_upstream)
+        .await
+        .unwrap_err()
+        .to_string();
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
     let raw_response = send_raw_request(
@@ -1418,12 +1424,7 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
             let diagnostic =
                 std::str::from_utf8(response.headers().get("x-proxelar-proxy-error").unwrap())
                     .unwrap();
-            assert!(
-                diagnostic
-                    .to_ascii_lowercase()
-                    .contains("connection refused"),
-                "{diagnostic}"
-            );
+            assert_eq!(diagnostic, expected_error);
             assert_response_header(&raw_response, "x-proxelar-proxy-error", diagnostic);
         }
         other => panic!("expected RequestComplete event, got {other:?}"),
