@@ -7,6 +7,16 @@
 
 ## [Unreleased]
 
+### New features
+
+- **DNS over TCP:** DNS mode now also answers queries over TCP, on the same port as UDP, and forwards them to the upstream resolver over TCP. A client that gets a truncated UDP answer can retry over TCP and get the whole answer through the same handler. Queries on one connection are answered as they complete, possibly out of order, and a connection that stays idle for 30 seconds is closed. See the `dns_allowlist` example.
+- **DNS over a connection you provide:** `Proxy::serve_connection_with_dns_handler` serves length-prefixed DNS queries, as sent over TCP, on one connection you already have: a TCP or Unix stream, or a child process's stdout and stdin combined with `tokio::io::join`. You decide how long that connection lives: it is never closed for being idle.
+
+### Updating from 0.8
+
+- **`DnsConfig` is now `#[non_exhaustive]`:** build it with `DnsConfig::new` and set its fields, so new DNS options are not breaking changes.
+- **DNS mode needs an explicit port:** it listens on UDP and TCP on the same port, so an address with port 0 is rejected.
+
 ## [0.8.0] - 2026-12-02
 
 ### New features
