@@ -47,7 +47,7 @@ pub async fn run(
     wireguard_setup: Option<Arc<WireGuardSetup>>,
     cancel: CancellationToken,
     theme: Theme,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> io::Result<()> {
     enable_raw_mode()?;
     let _guard = RawModeGuard;
 
@@ -82,7 +82,7 @@ pub async fn run(
                 }
                 Some(Ok(Event::Resize(_, _))) => dirty = true,
                 Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error.into()),
+                Some(Err(error)) => return Err(error),
                 None => break,
             },
             _ = render_interval.tick() => {
