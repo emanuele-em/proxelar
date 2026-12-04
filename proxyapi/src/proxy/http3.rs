@@ -550,7 +550,7 @@ where
                 tracing::debug!("Failed to rewrite RFC 9220 WebSocket URI: {error}");
                 return Ok(handler.synthetic_protocol_response(
                     StatusCode::BAD_GATEWAY,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Bad Gateway: URI rewrite failed"),
                 ));
             }
@@ -567,7 +567,7 @@ where
             tracing::debug!("RFC 9220 upstream handshake failed: {error}");
             return Ok(handler.synthetic_protocol_response(
                 StatusCode::BAD_GATEWAY,
-                http::HeaderMap::new(),
+                crate::handler::proxy_error_headers(&error),
                 Bytes::from_static(b"Bad Gateway"),
             ));
         }

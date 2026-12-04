@@ -352,7 +352,21 @@ fn send_request_complete(
     );
 }
 
-fn synthetic_response_parts(
+/// Preserve the underlying diagnostic without inventing error categories.
+pub(crate) fn proxy_error_headers(error: &impl std::fmt::Display) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    // HTTP forbids line breaks in field values. Keep the original diagnostic
+    // in the log when it cannot be sent verbatim as a header.
+    if let Ok(value) = http::HeaderValue::from_str(&error.to_string()) {
+        headers.insert("x-proxelar-proxy-error", value);
+    }
+    headers
+}
+
+/// Build response parts exactly as given. Responses the user chose (route
+/// rules, Lua short-circuits and blocked interceptions) use these directly, so
+/// a mocked error looks like the origin's.
+fn response_parts(
     status: http::StatusCode,
     headers: http::HeaderMap,
     body: Bytes,
@@ -366,6 +380,29 @@ fn synthetic_response_parts(
         .body(body)
         .expect("synthetic response components should be valid")
         .into_parts()
+}
+
+/// Build the parts of a response the proxy generates itself. An error status
+/// is marked with `x-proxelar-proxy-error`.
+fn synthetic_response_parts(
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+    body: Bytes,
+) -> (http::response::Parts, Bytes) {
+    let (mut parts, body) = response_parts(status, headers, body);
+    // Clients need to distinguish a proxy failure from the same status
+    // returned by the origin. Preserve an underlying diagnostic supplied by
+    // the caller, using the status text when there is none.
+    if status.is_client_error() || status.is_server_error() {
+        parts
+            .headers
+            .entry("x-proxelar-proxy-error")
+            .or_insert_with(|| {
+                http::HeaderValue::from_str(status.canonical_reason().unwrap_or(status.as_str()))
+                    .expect("HTTP status text is a valid header value")
+            });
+    }
+    (parts, body)
 }
 
 /// Build a protocol-level synthetic response without capture side effects.
@@ -838,6 +875,19 @@ impl CapturingHandler {
         Response::from_parts(parts, body::full(body))
     }
 
+    /// Like [`Self::synthetic_response`], for a response the user chose: a
+    /// route rule or a blocked interception. It is not marked as a proxy error.
+    fn deliberate_response(
+        &mut self,
+        status: http::StatusCode,
+        headers: http::HeaderMap,
+        body: Bytes,
+    ) -> Response<ProxyBody> {
+        let (parts, body) = response_parts(status, headers, body);
+        self.emit_response_snapshot(&parts, body.clone());
+        Response::from_parts(parts, body::full(body))
+    }
+
     pub(crate) fn synthetic_protocol_response(
         &mut self,
         status: http::StatusCode,
@@ -854,7 +904,7 @@ impl CapturingHandler {
         headers: HeaderBlock,
         body: Bytes,
     ) -> Result<Response<ProxyBody>, crate::header::HeaderConversionError> {
-        let (mut parts, body) = synthetic_response_parts(status, http::HeaderMap::new(), body);
+        let (mut parts, body) = response_parts(status, http::HeaderMap::new(), body);
         preserve_headers(&mut parts.headers, &mut parts.extensions, headers)?;
         self.emit_response_snapshot(&parts, body.clone());
         Ok(Response::from_parts(parts, body::full(body)))
@@ -887,7 +937,7 @@ impl CapturingHandler {
             tracing::warn!(%error, "Invalid intercepted response headers");
             return self.synthetic_response(
                 http::StatusCode::BAD_GATEWAY,
-                http::HeaderMap::new(),
+                proxy_error_headers(&error),
                 Bytes::from_static(b"Invalid intercepted response headers"),
             );
         }
@@ -1351,13 +1401,13 @@ impl CapturingHandler {
                 ));
                 let response = match response_body {
                     RuleResponseBody::Full(bytes) => {
-                        self.synthetic_response(status, headers, bytes)
+                        self.deliberate_response(status, headers, bytes)
                     }
                     RuleResponseBody::Stream(body) => {
                         // Capture mapped files like upstream bodies: the
                         // preview honours the capture limit and disk capture,
                         // and the client still reads the file as it streams.
-                        let (parts, _) = synthetic_response_parts(status, headers, Bytes::new());
+                        let (parts, _) = response_parts(status, headers, Bytes::new());
                         self.stream_response(parts, body).await
                     }
                 };
@@ -1560,7 +1610,7 @@ impl CapturingHandler {
                             );
                             return CompatRequestOrResponse::Response(self.synthetic_response(
                                 http::StatusCode::BAD_REQUEST,
-                                http::HeaderMap::new(),
+                                proxy_error_headers(&error),
                                 Bytes::from_static(b"Invalid edited headers"),
                             ));
                         }
@@ -1595,7 +1645,7 @@ impl CapturingHandler {
                         // Short-circuit: captured_request is already set above.
                         let status_code = http::StatusCode::from_u16(status)
                             .unwrap_or(http::StatusCode::BAD_GATEWAY);
-                        return CompatRequestOrResponse::Response(self.synthetic_response(
+                        return CompatRequestOrResponse::Response(self.deliberate_response(
                             status_code,
                             http::HeaderMap::new(),
                             body,
@@ -1734,7 +1784,7 @@ impl HttpHandler for CapturingHandler {
                 tracing::warn!("Handler compatibility conversion failed: {error}");
                 return RequestOrResponse::Response(response_to_protocol(self.synthetic_response(
                     http::StatusCode::BAD_REQUEST,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Invalid request headers"),
                 )));
             }
@@ -1761,7 +1811,7 @@ impl HttpHandler for CapturingHandler {
                 tracing::warn!("Handler compatibility conversion failed: {error}");
                 return response_to_protocol(self.synthetic_response(
                     http::StatusCode::BAD_GATEWAY,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Invalid upstream headers"),
                 ));
             }
@@ -2120,6 +2170,106 @@ mod tests {
             }
             other => panic!("expected RequestComplete, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_error_header_marks_generated_errors_without_changing_upstream_responses() {
+        for code in [200, 302, 400, 403, 500, 502, 503, 504, 599] {
+            let status = StatusCode::from_u16(code).unwrap();
+            let response = pure_synthetic_protocol_response(
+                status,
+                HeaderMap::new(),
+                Bytes::from_static(b"details stay in the body"),
+            );
+            let expected = (status.is_client_error() || status.is_server_error()).then(|| {
+                status
+                    .canonical_reason()
+                    .unwrap_or(status.as_str())
+                    .as_bytes()
+            });
+            assert_eq!(
+                response.head.headers.get("x-proxelar-proxy-error"),
+                expected
+            );
+            assert_eq!(
+                response.body.collect().await.unwrap().data.as_ref(),
+                b"details stay in the body"
+            );
+
+            let (event_tx, _event_rx) = mpsc::channel(1);
+            let mut handler = CapturingHandler::new(event_tx);
+            let response = handler
+                .handle_upstream_response(
+                    Response::builder()
+                        .status(status)
+                        .body(body::full(Bytes::from_static(b"upstream body")))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), status);
+            assert!(!response.headers().contains_key("x-proxelar-proxy-error"));
+            assert_eq!(body_bytes(response).await.as_ref(), b"upstream body");
+        }
+    }
+
+    #[tokio::test]
+    async fn chosen_error_responses_are_not_marked_as_proxy_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut rules = crate::rules::RouteRules::default();
+        rules
+            .map_local("http://local.test/", directory.path())
+            .unwrap();
+        rules.rules.push(crate::rules::RouteRule::Mock {
+            url_prefix: "http://mock.test/".to_owned(),
+            method: None,
+            status: 503,
+            headers: vec![],
+            body: "mocked outage".to_owned(),
+        });
+        let (events, _receiver) = mpsc::channel(10);
+        let mut handler = CapturingHandler::new(events).with_route_rules(Arc::new(rules));
+        let context = HttpContext::new(crate::ClientInfo::Ip("127.0.0.1:12345".parse().unwrap()));
+        for (uri, status) in [
+            ("http://mock.test/status", StatusCode::SERVICE_UNAVAILABLE),
+            ("http://local.test/missing.txt", StatusCode::NOT_FOUND),
+        ] {
+            let request = ProxyRequest::new(
+                RequestHead::new(
+                    Method::GET,
+                    uri.parse().unwrap(),
+                    Version::HTTP_11,
+                    HeaderBlock::new(),
+                ),
+                ProxyBody::empty(),
+            );
+            let RequestOrResponse::Response(response) =
+                handler.handle_request(&context, request).await
+            else {
+                panic!("expected a rule response for {uri}");
+            };
+            assert_eq!(response.head.status, status, "{uri}");
+            assert!(
+                response
+                    .head
+                    .headers
+                    .get("x-proxelar-proxy-error")
+                    .is_none(),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_error_header_preserves_the_error_text_and_rejects_header_injection() {
+        let directory = tempfile::tempdir().unwrap();
+        let error = std::fs::read(directory.path().join("missing")).unwrap_err();
+        let (parts, _) = synthetic_response_parts(
+            StatusCode::BAD_GATEWAY,
+            proxy_error_headers(&error),
+            Bytes::new(),
+        );
+        assert_eq!(parts.headers["x-proxelar-proxy-error"], error.to_string());
+        assert!(proxy_error_headers(&"first line\r\nx-injected: yes").is_empty());
     }
 
     #[tokio::test]

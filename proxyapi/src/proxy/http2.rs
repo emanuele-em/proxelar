@@ -221,7 +221,7 @@ impl<H: HttpHandler> ForwardH2Service<H> {
                 tracing::error!("Native HTTP/2 forward error: {error}");
                 Ok(handler.synthetic_protocol_response(
                     StatusCode::BAD_GATEWAY,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Bad Gateway"),
                 ))
             }
@@ -267,7 +267,7 @@ impl HttpService for ReverseH2Service {
                     tracing::error!("Failed to rewrite HTTP/2 reverse URI: {error}");
                     return Ok(handler.synthetic_protocol_response(
                         StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway: URI rewrite failed"),
                     ));
                 }
@@ -278,7 +278,7 @@ impl HttpService for ReverseH2Service {
                     tracing::error!("Native HTTP/2 reverse error: {error}");
                     Ok(handler.synthetic_protocol_response(
                         StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway"),
                     ))
                 }
@@ -321,7 +321,7 @@ async fn handle_extended_websocket<H: HttpHandler>(
                 tracing::error!("Failed to rewrite RFC 8441 WebSocket URI: {error}");
                 return Ok(handler.synthetic_protocol_response(
                     StatusCode::BAD_GATEWAY,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Bad Gateway: URI rewrite failed"),
                 ));
             }
@@ -338,7 +338,7 @@ async fn handle_extended_websocket<H: HttpHandler>(
             tracing::error!("RFC 8441 upstream handshake failed: {error}");
             return Ok(handler.synthetic_protocol_response(
                 StatusCode::BAD_GATEWAY,
-                http::HeaderMap::new(),
+                crate::handler::proxy_error_headers(&error),
                 Bytes::from_static(b"Bad Gateway"),
             ));
         }

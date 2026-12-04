@@ -223,7 +223,7 @@ impl<H: HttpHandler> HttpService for ForwardHttp1Service<H> {
                     tracing::error!("Native forward HTTP/1 error: {error}");
                     Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway"),
                     ))
                 }
@@ -1065,7 +1065,7 @@ pub(super) async fn handle_replay(
                 tracing::warn!("Replay response conversion failed: {error}");
                 handler.emit_synthetic_completion(
                     http::StatusCode::BAD_GATEWAY,
-                    http::HeaderMap::new(),
+                    crate::handler::proxy_error_headers(&error),
                     Bytes::from_static(b"Replay response contained invalid headers"),
                 );
             }
@@ -1074,7 +1074,7 @@ pub(super) async fn handle_replay(
             tracing::warn!("Replay request failed: {e}");
             handler.emit_synthetic_completion(
                 http::StatusCode::BAD_GATEWAY,
-                http::HeaderMap::new(),
+                crate::handler::proxy_error_headers(&e),
                 Bytes::from(format!("Replay request failed: {e}")),
             );
         }
