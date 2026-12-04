@@ -7,7 +7,13 @@
 
 ## [Unreleased]
 
-- Expose the existing TUI through `proxelar::tui::run` so applications using `proxyapi` can inspect, intercept and replay their own proxy traffic. The traffic table uses the observed body size for disk captures and bounded previews.
+### New features
+
+- **Proxelar's TUI in your application:** `proxelar::tui::run` shows the traffic of a proxy you run with `proxyapi`, with the same inspection, interception and replay as the `proxelar` command. `InterceptConfig::intercept` is now public, so an application can combine its own interception callback with decisions made in the TUI.
+
+### Bug fixes
+
+- Fixed the TUI traffic table showing the size of the stored preview instead of the whole response when bodies are captured to disk or exceed the capture limit. Replayed requests with a capture limit now count the whole response too.
 
 ## [0.8.0] - 2026-12-02
 

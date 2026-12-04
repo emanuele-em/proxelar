@@ -80,8 +80,12 @@ const SCHEMA_VERSION: u32 = 1;
 
 /// Every colorable role in the TUI. Missing keys in a theme TOML file fall
 /// back to [`Theme::default`] (see the container-level `#[serde(default)]`).
+///
+/// New roles may be added in any release, so build a `Theme` from
+/// [`Theme::default`] or [`resolve_theme_name`] rather than a struct literal.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Theme {
     pub schema_version: u32,
 
@@ -316,7 +320,7 @@ impl Default for Theme {
 }
 
 impl Theme {
-    pub fn method_color(&self, method: &str) -> Color {
+    pub(crate) fn method_color(&self, method: &str) -> Color {
         match method {
             "GET" => self.method_get.0,
             "POST" => self.method_post.0,
@@ -328,7 +332,7 @@ impl Theme {
         }
     }
 
-    pub fn proto_color(&self, proto: &str) -> Color {
+    pub(crate) fn proto_color(&self, proto: &str) -> Color {
         match proto {
             "HTTPS" => self.proto_https.0,
             "WSS" => self.proto_wss.0,
@@ -341,7 +345,7 @@ impl Theme {
         }
     }
 
-    pub fn status_style(&self, status: u16) -> Style {
+    pub(crate) fn status_style(&self, status: u16) -> Style {
         match status {
             100..=199 => Style::default().fg(self.status_1xx.0),
             200..=299 => Style::default().fg(self.status_2xx.0),
@@ -354,7 +358,7 @@ impl Theme {
         }
     }
 
-    pub fn content_type_color(&self, ct: &str) -> Color {
+    pub(crate) fn content_type_color(&self, ct: &str) -> Color {
         if ct == "[no content]" {
             return self.content_type_none.0;
         }
@@ -374,7 +378,7 @@ impl Theme {
         }
     }
 
-    pub fn size_color(&self, bytes: usize) -> Color {
+    pub(crate) fn size_color(&self, bytes: usize) -> Color {
         match bytes {
             0 => self.size_zero.0,
             1..=1_023 => self.size_small.0,
@@ -385,7 +389,7 @@ impl Theme {
         }
     }
 
-    pub fn duration_color(&self, ms: i64) -> Color {
+    pub(crate) fn duration_color(&self, ms: i64) -> Color {
         match ms {
             ms if ms < 0 => self.duration_unknown.0,
             0..=99 => self.duration_fast.0,
@@ -593,35 +597,6 @@ pub fn resolve_theme_name(
     parse_theme(&contents, &path.display().to_string()).map(Some)
 }
 
-pub fn built_in_theme_names_display() -> String {
-    built_in_theme_names().join(", ")
-}
-
-/// Detect whether the terminal/OS is in dark mode, for `theme = "system"`.
-///
-/// Checked in order: `COLORFGBG` (set by many terminals per-session), then
-/// macOS's OS-level appearance setting. Defaults to dark when neither signal
-/// is available.
-pub fn is_dark_mode() -> bool {
-    if let Ok(val) = std::env::var("COLORFGBG") {
-        if let Some(bg) = val.rsplit(';').next() {
-            if let Ok(code) = bg.trim().parse::<u8>() {
-                return !matches!(code, 7 | 15);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-        {
-            return output.status.success();
-        }
-    }
-    true
-}
-
 /// Apply single-color overrides (e.g. from config.toml's `[colors]` table)
 /// on top of an already-resolved theme. Unknown keys and invalid colors
 /// warn and are skipped rather than failing startup.
@@ -742,10 +717,6 @@ fn set_theme_field(theme: &mut Theme, key: &str, color: Color) -> bool {
 }
 
 #[cfg(test)]
-#[path = "test_support.rs"]
-pub(crate) mod test_support;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -839,14 +810,5 @@ mod tests {
         assert_eq!(theme.status_bar_bg.0, Color::Rgb(0x11, 0x22, 0x33));
         assert_eq!(theme.status_bar_fg.0, Theme::default().status_bar_fg.0);
         assert_eq!(warnings.len(), 2);
-    }
-
-    #[test]
-    fn is_dark_mode_respects_colorfgbg() {
-        let _guard = test_support::ColorfgbgGuard::new();
-        std::env::set_var("COLORFGBG", "15;0");
-        assert!(is_dark_mode());
-        std::env::set_var("COLORFGBG", "0;15");
-        assert!(!is_dark_mode());
     }
 }
