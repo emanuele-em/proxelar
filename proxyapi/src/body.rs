@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use proxelar_proto::{BodyFrame, BodyResult, CollectedBody};
 use std::collections::VecDeque;
 use std::io::Seek as _;
@@ -12,6 +12,12 @@ pub use proxelar_proto::ProxyBody;
 
 // A disk capture must bound its memory independently of the total file limit.
 pub(crate) const CAPTURE_BUFFER_SIZE: usize = 64 * 1024;
+
+// Clients such as manifest readers intentionally stop before EOF. Completing a
+// finite disk capture lets later readers reuse that transfer, but disconnected
+// clients must not retain unlimited origin connections or disk writers.
+static BACKGROUND_CAPTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+const CAPTURE_COMPLETION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub(crate) struct BodyCapture {
@@ -217,16 +223,17 @@ impl BodyCapture {
     }
 }
 
-struct CaptureBody<F: FnOnce()> {
+struct CaptureBody<F: FnOnce() + Send + Unpin + 'static> {
     inner: ProxyBody,
     capture: BodyCapture,
     on_complete: Option<F>,
     pending: Option<BodyResult>,
     offset: usize,
     ending: bool,
+    draining: bool,
 }
 
-impl<F: FnOnce()> CaptureBody<F> {
+impl<F: FnOnce() + Send + Unpin + 'static> CaptureBody<F> {
     fn complete(&mut self) {
         if let Some(on_complete) = self.on_complete.take() {
             on_complete();
@@ -236,7 +243,7 @@ impl<F: FnOnce()> CaptureBody<F> {
 
 impl<F> Stream for CaptureBody<F>
 where
-    F: FnOnce() + Unpin,
+    F: FnOnce() + Send + Unpin + 'static,
 {
     type Item = BodyResult;
 
@@ -285,10 +292,64 @@ where
     }
 }
 
-impl<F: FnOnce()> Drop for CaptureBody<F> {
+impl<F: FnOnce() + Send + Unpin + 'static> Drop for CaptureBody<F> {
     fn drop(&mut self) {
         if self.on_complete.is_none() {
             return;
+        }
+        let finish_capture = {
+            let state = self
+                .capture
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            !self.draining
+                && state.disk
+                && !state.truncated
+                && state.file.is_some()
+                && self
+                    .inner
+                    .exact_length()
+                    .zip(self.capture.limit)
+                    .is_some_and(|(length, limit)| {
+                        length <= limit as u64
+                            && (state.total_seen < length as usize
+                                || self.pending.is_some()
+                                || !state.flushed)
+                    })
+        };
+        if finish_capture {
+            if let (Ok(runtime), Ok(permit)) = (
+                tokio::runtime::Handle::try_current(),
+                BACKGROUND_CAPTURES.try_acquire(),
+            ) {
+                // Transfer the existing stream, partial frame and writer rather
+                // than fetching again or buffering the remainder. Only known-size
+                // bodies within the capture limit qualify; open-ended streams keep
+                // ordinary cancellation. A timeout drops this body once, without
+                // recursively scheduling another completion attempt.
+                let mut body = Self {
+                    inner: std::mem::replace(&mut self.inner, ProxyBody::empty()),
+                    capture: self.capture.clone(),
+                    on_complete: self.on_complete.take(),
+                    pending: self.pending.take(),
+                    offset: self.offset,
+                    ending: self.ending,
+                    draining: true,
+                };
+                runtime.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(CAPTURE_COMPLETION_TIMEOUT, async {
+                        while let Some(frame) = body.next().await {
+                            if frame.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                });
+                return;
+            }
         }
         {
             let mut state = self
@@ -334,6 +395,7 @@ where
         pending: None,
         offset: 0,
         ending: false,
+        draining: false,
     })
     .with_trailer_hint(may_have_trailers);
     match exact_length {
@@ -393,7 +455,6 @@ pub fn empty() -> ProxyBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt as _;
     use proxyapi_models::HeaderBlock;
     use std::io::Read as _;
     use tokio::io::AsyncReadExt as _;
@@ -455,6 +516,42 @@ mod tests {
                 assert_eq!(captured, expected);
             } else {
                 assert!(snapshot.file.is_none());
+            }
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn finite_disk_capture_finishes_after_reader_disconnects() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+        // Both cases read a real file. Only a response that fits the configured
+        // disk limit may retain its stream after the consumer disconnects.
+        for limit in [expected.len(), expected.len() - 1] {
+            let state = BodyCapture::on_disk(Some(limit), directory.path()).await;
+            let (done, completed) = tokio::sync::oneshot::channel();
+            let mut body = capture(lockfile_body().await, state.clone(), move || {
+                let _ = done.send(());
+            });
+            assert!(matches!(body.next().await, Some(Ok(BodyFrame::Data(_)))));
+            drop(body);
+            tokio::time::timeout(std::time::Duration::from_secs(2), completed)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot = state.snapshot();
+            assert!(snapshot.bytes.is_empty());
+            if limit == expected.len() {
+                assert!(!snapshot.cancelled);
+                let mut bytes = Vec::new();
+                (&*snapshot.file.unwrap()).read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, expected);
+                assert_eq!(snapshot.total_seen, expected.len());
+            } else {
+                assert!(snapshot.file.is_none());
+                assert!(snapshot.cancelled);
+                assert!(snapshot.total_seen < expected.len());
             }
         }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
