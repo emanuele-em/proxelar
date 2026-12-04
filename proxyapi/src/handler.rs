@@ -995,9 +995,10 @@ impl CapturingHandler {
     }
 
     pub(crate) async fn record_upstream_response(&mut self, res: Response<ProxyBody>) {
-        if self.body_capture_directory.is_some() {
+        if self.body_capture_directory.is_some() || self.body_capture_limit.is_some() {
             // Replay has no downstream reader, but must use the same bounded
-            // capture path rather than collect the response into memory.
+            // capture path to count the full response even when its preview
+            // is limited or its body is stored on disk.
             let mut body = self.handle_upstream_response(res).await.into_body();
             while let Some(frame) = body.next().await {
                 if frame.is_err() {
@@ -2132,6 +2133,32 @@ mod tests {
 
         assert_eq!(collected.data.as_ref(), b"body");
         assert_eq!(collected.trailers, Some(trailers));
+    }
+
+    #[tokio::test]
+    async fn replay_counts_the_full_response_with_a_bounded_preview() {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let mut handler = CapturingHandler::new(event_tx);
+        handler.body_capture_limit = Some(4);
+        handler.pending_id = Some(78);
+        handler.captured_request = Some(CapturedRequest::buffered(proxied_request()));
+        handler
+            .record_upstream_response(Response::new(body::full(Bytes::from_static(
+                b"response body",
+            ))))
+            .await;
+        let ProxyEvent::RequestComplete {
+            response,
+            cancelled,
+            ..
+        } = event_rx.recv().await.unwrap()
+        else {
+            panic!("replay should complete");
+        };
+        assert!(!cancelled);
+        assert_eq!(response.body().as_ref(), b"resp");
+        assert_eq!(response.body_metadata().total_seen, 13);
+        assert!(response.body_metadata().truncated);
     }
 
     #[tokio::test]
