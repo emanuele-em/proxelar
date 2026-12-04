@@ -43,7 +43,7 @@ proxelar -m dns -p 5353 --dns-upstream 1.1.1.1:53 \
   --dns-map api.example.test=127.0.0.1
 ```
 
-DNS mode is a UDP DNS listener. It records queries and responses, forwards unmatched queries to the configured recursive resolver, and can synthesize A/AAAA answers. It is not a DNS-over-HTTPS resolver.
+DNS mode is a UDP and TCP DNS listener, on the same port. It records queries and responses, forwards unmatched queries to the configured recursive resolver over the transport they arrived on, and can synthesize A/AAAA answers. It is not a DNS-over-HTTPS resolver.
 
 ## Fixed-target raw UDP
 
