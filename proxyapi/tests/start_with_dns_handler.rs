@@ -2,8 +2,8 @@
 //! [`Proxy::serve_connection_with_dns_handler`].
 //!
 //! These tests start a real DNS proxy with a custom [`DnsHandler`] and
-//! assert behavior through a local upstream resolver and a UDP client,
-//! or a connection the test hands to the proxy.
+//! assert behavior through a local upstream resolver and a UDP or TCP
+//! client, or a connection the test hands to the proxy.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -14,7 +14,7 @@ use proxyapi::{
     UpstreamTlsConfig,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 mod support;
@@ -97,6 +97,40 @@ async fn test_start_with_dns_handler_filters_queries() {
     assert!(names
         .values()
         .any(|name| name.labels() == binary_name.labels()));
+}
+
+#[tokio::test]
+async fn test_start_with_dns_handler_serves_tcp_clients() {
+    let upstream = start_tcp_upstream_resolver().await;
+    let addr = isolated_loopback_addr();
+    let (event_tx, _event_rx) = mpsc::channel(64);
+    let proxy = Proxy::new(dns_config(addr, upstream, event_tx));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        proxy
+            .start_with_dns_handler(
+                AllowNameHandler("allowed.example.test".parse().unwrap()),
+                async {
+                    shutdown_rx.await.ok();
+                },
+            )
+            .await
+    });
+
+    let mut client = connect_tcp(addr).await;
+    write_frame(&mut client, &query(1, "allowed.example.test")).await;
+    write_frame(&mut client, &query(2, "blocked.example.test")).await;
+    let mut answers = HashMap::new();
+    for _ in 0..2 {
+        let answer = read_frame(&mut client).await;
+        answers.insert(u16::from_be_bytes([answer[0], answer[1]]), answer);
+    }
+    assert_eq!(answers[&1][3] & 0x0f, 0, "allowed query should be NOERROR");
+    assert_eq!(&answers[&1][6..8], &[0, 1], "upstream answer expected");
+    assert_eq!(answers[&2][3] & 0x0f, 3, "blocked query should be NXDOMAIN");
+
+    let _ = shutdown_tx.send(());
+    assert!(handle.await.unwrap().is_ok());
 }
 
 #[tokio::test]
@@ -293,6 +327,17 @@ async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(5), read)
         .await
         .expect("no DNS message in time")
+}
+
+/// Connect to the proxy, retrying while it binds its listener.
+async fn connect_tcp(addr: SocketAddr) -> TcpStream {
+    for _ in 0..50 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            return stream;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("DNS proxy is not accepting TCP connections");
 }
 
 /// Send `packet` until a response with the same transaction ID arrives.

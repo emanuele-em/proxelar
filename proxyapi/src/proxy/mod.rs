@@ -150,7 +150,7 @@ pub enum ProxyMode {
     },
     /// SOCKS5 listener with HTTP/HTTPS inspection and raw TCP fallback.
     Socks5,
-    /// UDP DNS inspection/override mode.
+    /// UDP and TCP DNS inspection/override mode.
     Dns { config: DnsConfig },
     /// Raw UDP request/response inspection through a fixed target.
     Udp { target: SocketAddr },
@@ -479,7 +479,7 @@ impl Proxy {
                                 self.config.addr,
                             ));
                         }
-                        ProxyMode::Dns { .. } => unreachable!("DNS mode uses its UDP serve loop"),
+                        ProxyMode::Dns { .. } => unreachable!("DNS mode uses its own serve loop"),
                         ProxyMode::Udp { .. } => unreachable!("UDP mode uses its datagram loop"),
                         ProxyMode::WireGuard { .. } => {
                             unreachable!("WireGuard mode uses its UDP serve loop")
@@ -709,8 +709,9 @@ impl Proxy {
     /// concurrently and forwarded over TCP. Answers are written as they
     /// complete, possibly out of order: match them to queries by ID.
     ///
-    /// The connection is never closed for being idle: the caller decides how
-    /// long it lives. [`ProxyConfig::addr`] is ignored. Returns an error if the
+    /// Unlike connections accepted by [`Proxy::start_with_dns_handler`], this
+    /// connection is never closed for being idle: the caller decides how long
+    /// it lives. [`ProxyConfig::addr`] is ignored. Returns an error if the
     /// connection fails or ends mid-message.
     ///
     /// Only [`ProxyMode::Dns`] is supported.

@@ -19,6 +19,11 @@ use crate::DnsName;
 /// control instead of queueing queries in memory.
 const MAX_IN_FLIGHT: usize = 64;
 
+/// How long a TCP client may stay idle, or take to accept an answer, before
+/// the proxy closes its connection. RFC 7766 section 6.2.3 asks servers to
+/// close idle connections and leaves the value to them.
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Trait for filtering queries in DNS proxy mode.
 ///
 /// Implementations must be `Clone` because the proxy clones the handler
@@ -96,9 +101,16 @@ pub async fn serve<H: DnsHandler>(
     event_tx: mpsc::Sender<ProxyEvent>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    if address.port() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DNS mode requires an explicit port so the UDP and TCP listeners can share it",
+        ));
+    }
     let socket = Arc::new(UdpSocket::bind(address).await?);
+    let listener = super::bind_tcp(address)?;
     tracing::info!(
-        "DNS proxy listening on {address}, upstream {}",
+        "DNS proxy listening on {address} over UDP and TCP, upstream {}",
         config.upstream
     );
     tokio::pin!(shutdown);
@@ -117,6 +129,33 @@ pub async fn serve<H: DnsHandler>(
                         handle_packet(socket, client, packet, config, handler, event_tx).await
                     {
                         tracing::debug!("DNS request failed: {error}");
+                    }
+                });
+            }
+            accepted = listener.accept() => {
+                let stream = match accepted {
+                    Ok((stream, _client)) => stream,
+                    Err(error) => {
+                        tracing::warn!("Failed to accept DNS connection: {error}");
+                        continue;
+                    }
+                };
+                super::disable_nagle(&stream);
+                super::limit_unsent_bytes(&stream);
+                let config = config.clone();
+                let event_tx = event_tx.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let served = serve_connection(
+                        stream,
+                        config,
+                        handler,
+                        event_tx,
+                        Some(TCP_IDLE_TIMEOUT),
+                    )
+                    .await;
+                    if let Err(error) = served {
+                        tracing::debug!("DNS connection failed: {error}");
                     }
                 });
             }
@@ -1183,5 +1222,16 @@ mod tests {
         assert!(!connection.task.is_finished());
         let error = closed(connection.task).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn serve_rejects_port_zero() {
+        let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        let address = "127.0.0.1:0".parse().unwrap();
+        let error = serve(address, config, ForwardAll, event_tx, async {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
