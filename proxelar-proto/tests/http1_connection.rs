@@ -1060,6 +1060,121 @@ async fn pool_retries_concurrent_requests_that_were_queued_but_never_written() {
     assert_eq!(connections.load(Ordering::SeqCst), paths.len());
 }
 
+/// Read one request head from a scripted origin and return its target.
+async fn read_request_target(peer: &mut DuplexStream) -> String {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(peer.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    head.split_whitespace().nth(1).unwrap().to_owned()
+}
+
+/// Answer the next request on a scripted origin after checking its target.
+async fn answer_ok(peer: &mut DuplexStream, path: &str) {
+    assert_eq!(read_request_target(peer).await, path);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pool_opens_another_connection_when_every_pooled_one_is_busy() {
+    let (peers_tx, mut peers) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Http1Pool::new(
+        ControlledConnector { peers: peers_tx },
+        ConnectionConfig::default(),
+    );
+    let key = PoolKey {
+        destination: "example.test:80".into(),
+        tls: false,
+        outbound_route: None,
+    };
+
+    // Fill the pool's five reusable connections with responses whose bodies
+    // have not arrived yet.
+    let mut origins = Vec::new();
+    let mut bodies = Vec::new();
+    for _ in 0..5 {
+        let sending = pool.send(
+            key.clone(),
+            request(Method::GET, "/busy", ProxyBody::empty()),
+        );
+        let origin = async {
+            let mut peer = peers.recv().await.unwrap();
+            assert_eq!(read_request_target(&mut peer).await, "/busy");
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            peer
+        };
+        let (response, peer) = tokio::join!(sending, origin);
+        origins.push(peer);
+        bodies.push(response.unwrap().body);
+    }
+
+    // Another request must not wait for any of them: it gets a sixth
+    // connection, which replaces the oldest busy one in the pool.
+    let (response, mut extra) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            pool.send(
+                key.clone(),
+                request(Method::GET, "/next", ProxyBody::empty())
+            ),
+            async {
+                let mut peer = peers.recv().await.unwrap();
+                answer_ok(&mut peer, "/next").await;
+                peer
+            }
+        )
+    })
+    .await
+    .expect("request waited behind busy connections");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+
+    // The sixth connection is reused once idle.
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            pool.send(
+                key.clone(),
+                request(Method::GET, "/again", ProxyBody::empty())
+            ),
+            answer_ok(&mut extra, "/again")
+        )
+    })
+    .await
+    .expect("idle connection was not reused");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+    assert!(
+        peers.try_recv().is_err(),
+        "an idle connection was available"
+    );
+
+    // The connection that left the pool still delivers its whole response,
+    // then closes instead of waiting for reuse.
+    origins[0].write_all(b"done").await.unwrap();
+    assert_eq!(bodies.remove(0).collect().await.unwrap().data, "done");
+    let mut byte = [0_u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), origins[0].read(&mut byte))
+        .await
+        .expect("connection removed from the pool stayed open");
+    assert_eq!(read.unwrap(), 0);
+
+    // A connection still in the pool is reused after its response.
+    origins[1].write_all(b"done").await.unwrap();
+    assert_eq!(bodies.remove(0).collect().await.unwrap().data, "done");
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            pool.send(key, request(Method::GET, "/reuse", ProxyBody::empty())),
+            answer_ok(&mut origins[1], "/reuse")
+        )
+    })
+    .await
+    .expect("pooled connection was not reused after its response");
+    assert_eq!(response.unwrap().body.collect().await.unwrap().data, "ok");
+    assert!(peers.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn reset_content_response_is_framed_and_keeps_connection_reusable() {
     #[derive(Clone)]
