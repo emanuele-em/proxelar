@@ -268,7 +268,11 @@ where
         let parsed = loop {
             match parser.request_head_len(&buffer).map_err(protocol_error)? {
                 Some(consumed) => {
-                    let head = buffer.split_to(consumed).freeze();
+                    // Header fields retain slices of this allocation after the body
+                    // finishes (for example in the TUI). Copy only the head so
+                    // a small header cannot keep the much larger read buffer alive.
+                    let head = Bytes::copy_from_slice(&buffer[..consumed]);
+                    buffer.advance(consumed);
                     break parser.parse_request_bytes(head).map_err(protocol_error)?;
                 }
                 None => {
@@ -959,7 +963,10 @@ where
     loop {
         match parser.response_head_len(buffer).map_err(protocol_error)? {
             Some(consumed) => {
-                let head = buffer.split_to(consumed).freeze();
+                // Retained response headers must not retain a large body read
+                // buffer. One compact copy still shares bytes between fields.
+                let head = Bytes::copy_from_slice(&buffer[..consumed]);
+                buffer.advance(consumed);
                 let parsed = parser.parse_response_bytes(head).map_err(protocol_error)?;
                 if parsed.head.status.is_informational()
                     && parsed.head.status != StatusCode::SWITCHING_PROTOCOLS
