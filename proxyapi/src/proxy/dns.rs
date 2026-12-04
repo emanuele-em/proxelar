@@ -4,7 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
 use crate::event::{next_id, ProxyEvent};
@@ -48,6 +49,19 @@ impl DnsHandler for ForwardAll {
     async fn handle_query(&self, _name: &DnsName, _query_type: u16) -> DnsDecision {
         DnsDecision::Forward
     }
+}
+
+/// Transport a client query arrived on. Queries are forwarded to the
+/// upstream resolver over the same transport, so a client that retries a
+/// truncated UDP answer over TCP gets the full answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DnsTransport {
+    Udp,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed once stream connections are served")
+    )]
+    Tcp,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +130,7 @@ async fn handle_packet<H: DnsHandler>(
     handler: H,
     event_tx: mpsc::Sender<ProxyEvent>,
 ) -> std::io::Result<()> {
-    let response = resolve_packet(packet, config, handler, event_tx).await?;
+    let response = resolve_packet(packet, config, handler, event_tx, DnsTransport::Udp).await?;
     socket.send_to(&response, client).await?;
     Ok(())
 }
@@ -126,6 +140,7 @@ pub(crate) async fn resolve_packet<H: DnsHandler>(
     config: DnsConfig,
     handler: H,
     event_tx: mpsc::Sender<ProxyEvent>,
+    arrival: DnsTransport,
 ) -> std::io::Result<Vec<u8>> {
     let query = parse_query(&packet)?;
     let id = next_id();
@@ -154,7 +169,10 @@ pub(crate) async fn resolve_packet<H: DnsHandler>(
     } else {
         match handler.handle_query(&query.name, query.query_type).await {
             DnsDecision::Forward => {
-                let response = forward(&packet, config.upstream).await?;
+                let response = match arrival {
+                    DnsTransport::Udp => forward(&packet, config.upstream).await?,
+                    DnsTransport::Tcp => forward_tcp(&packet, config.upstream).await?,
+                };
                 let answers = parse_answers(&response).unwrap_or_default();
                 (response, answers, false)
             }
@@ -169,6 +187,10 @@ pub(crate) async fn resolve_packet<H: DnsHandler>(
     Ok(response)
 }
 
+fn upstream_timeout() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS upstream timeout")
+}
+
 async fn forward(packet: &[u8], upstream: SocketAddr) -> std::io::Result<Vec<u8>> {
     let bind_address = if upstream.is_ipv6() {
         "[::]:0"
@@ -181,9 +203,56 @@ async fn forward(packet: &[u8], upstream: SocketAddr) -> std::io::Result<Vec<u8>
     let mut response = vec![0_u8; 65_535];
     let length = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut response))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS upstream timeout"))??;
+        .map_err(|_| upstream_timeout())??;
     response.truncate(length);
     Ok(response)
+}
+
+/// Forwards one query over a new TCP connection and reads its response.
+///
+/// Each query costs a handshake and a socket in TIME_WAIT, and holds its own
+/// upstream connection while in flight. Pipelining over a few reused
+/// connections (RFC 7766 section 6.2.1) would lift that, at the cost of
+/// rewriting query IDs and reconnecting.
+async fn forward_tcp(packet: &[u8], upstream: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(upstream))
+        .await
+        .map_err(|_| upstream_timeout())??;
+    write_frame(&mut stream, packet).await?;
+    let response = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .map_err(|_| upstream_timeout())??
+        .ok_or_else(|| invalid("DNS upstream closed without a response"))?;
+    Ok(response)
+}
+
+/// Reads one TCP-framed DNS message (RFC 1035 section 4.2.2).
+///
+/// Returns `None` when the peer closed the stream between messages. A
+/// stream that ends mid-frame is an error.
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>> {
+    let mut length = [0_u8; 2];
+    if stream.read(&mut length[..1]).await? == 0 {
+        return Ok(None);
+    }
+    stream.read_exact(&mut length[1..]).await?;
+    let mut message = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut message).await?;
+    Ok(Some(message))
+}
+
+/// Writes one TCP-framed DNS message (RFC 1035 section 4.2.2).
+///
+/// The prefix and the message go out in one write, as RFC 7766 section 8
+/// recommends: with two, Nagle's algorithm holds the message until the
+/// peer's delayed ACK of the prefix, tens of milliseconds per message.
+async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, message: &[u8]) -> std::io::Result<()> {
+    let length = u16::try_from(message.len())
+        .map_err(|_| invalid("DNS message exceeds the 16-bit TCP length prefix"))?;
+    let mut frame = Vec::with_capacity(2 + message.len());
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(message);
+    stream.write_all(&frame).await
 }
 
 struct Query {
@@ -449,9 +518,15 @@ mod tests {
         // Encode the same text in one label, rather than two.
         packet[12] = 12;
         packet[20] = b'.';
-        let response = resolve_packet(packet.clone(), config.clone(), BlockAll, event_tx.clone())
-            .await
-            .unwrap();
+        let response = resolve_packet(
+            packet.clone(),
+            config.clone(),
+            BlockAll,
+            event_tx.clone(),
+            DnsTransport::Udp,
+        )
+        .await
+        .unwrap();
         assert_eq!(response[3] & 0x0f, 3);
         assert_eq!(&response[6..8], &[0, 0]);
         let ProxyEvent::DnsQuery { name, .. } = event_rx.recv().await.unwrap() else {
@@ -464,7 +539,7 @@ mod tests {
             r"example\.test".parse().unwrap(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
-        let response = resolve_packet(packet, config, BlockAll, event_tx)
+        let response = resolve_packet(packet, config, BlockAll, event_tx, DnsTransport::Udp)
             .await
             .unwrap();
         assert_eq!(response[3] & 0x0f, 0);
@@ -626,5 +701,109 @@ mod tests {
             override_response(&clean, &parsed, IpAddr::V4(Ipv4Addr::LOCALHOST), 30).unwrap()[3],
             0x80
         );
+    }
+
+    /// Accepts one framed query over TCP and answers with QR set.
+    async fn tcp_upstream_echo() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let frame = read_frame(&mut stream)
+                .await
+                .unwrap()
+                .expect("one framed query");
+            let parsed = parse_query(&frame).unwrap();
+            assert_eq!(parsed.name.to_string(), "example.test");
+            let mut response = frame;
+            response[2] |= 0x80; // QR
+            write_frame(&mut stream, &response).await.unwrap();
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn tcp_queries_are_forwarded_over_tcp() {
+        let upstream = tcp_upstream_echo().await;
+        let config = DnsConfig::new(upstream);
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let response = resolve_packet(
+            query("example.test", 1),
+            config,
+            ForwardAll,
+            event_tx,
+            DnsTransport::Tcp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response[2] & 0x80, 0x80);
+    }
+
+    #[tokio::test]
+    async fn tcp_frames_round_trip_and_fail_closed_on_truncation() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+
+        // Round trip one framed message.
+        let message = query("example.test", 1);
+        write_frame(&mut a, &message).await.unwrap();
+        assert_eq!(read_frame(&mut b).await.unwrap().unwrap(), message);
+
+        // Clean EOF between frames ends the stream.
+        drop(a);
+        assert_eq!(read_frame(&mut b).await.unwrap(), None);
+
+        // A length prefix that promises more than the peer sends errors.
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&[0, 4, 0xaa, 0xbb]).await.unwrap();
+        drop(a);
+        assert!(read_frame(&mut b).await.is_err());
+
+        // Messages that do not fit the 16-bit prefix are refused.
+        assert!(write_frame(&mut b, &vec![0_u8; 65_536]).await.is_err());
+    }
+
+    /// Records every write it is handed, accepting each one whole.
+    #[derive(Default)]
+    struct RecordingWriter(Vec<Vec<u8>>);
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_frames_go_out_in_a_single_write() {
+        let message = query("example.test", 1);
+        let mut writer = RecordingWriter::default();
+        write_frame(&mut writer, &message).await.unwrap();
+
+        let [frame] = writer.0.as_slice() else {
+            panic!("expected one write, got {}", writer.0.len());
+        };
+        assert_eq!(
+            &frame[..2],
+            &u16::try_from(message.len()).unwrap().to_be_bytes()
+        );
+        assert_eq!(&frame[2..], message.as_slice());
     }
 }
