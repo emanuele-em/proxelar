@@ -32,36 +32,22 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Display traffic from a running proxy and handle interactive interception and replay.
+///
+/// Uses the same channels and shared interception state as [`proxyapi::ProxyConfig`].
+/// Returns when the user quits, the event channel closes, or `cancel` is cancelled.
+/// The caller then shuts down its proxy. Terminal state is restored on return.
+///
+/// # Errors
+/// Returns terminal setup, input, or rendering errors to the application.
 pub async fn run(
-    event_rx: mpsc::Receiver<ProxyEvent>,
-    intercept: Arc<InterceptConfig>,
-    replay_tx: mpsc::Sender<ProxiedRequest>,
-    wireguard_setup: Option<Arc<WireGuardSetup>>,
-    cancel: CancellationToken,
-    theme: Theme,
-) {
-    if let Err(e) = run_inner(
-        event_rx,
-        intercept,
-        replay_tx,
-        wireguard_setup,
-        cancel,
-        theme,
-    )
-    .await
-    {
-        eprintln!("TUI error: {e}");
-    }
-}
-
-async fn run_inner(
     mut event_rx: mpsc::Receiver<ProxyEvent>,
     intercept: Arc<InterceptConfig>,
     replay_tx: mpsc::Sender<ProxiedRequest>,
     wireguard_setup: Option<Arc<WireGuardSetup>>,
     cancel: CancellationToken,
     theme: Theme,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> io::Result<()> {
     enable_raw_mode()?;
     let _guard = RawModeGuard;
 
@@ -96,7 +82,7 @@ async fn run_inner(
                 }
                 Some(Ok(Event::Resize(_, _))) => dirty = true,
                 Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(error.into()),
+                Some(Err(error)) => return Err(error),
                 None => break,
             },
             _ = render_interval.tick() => {

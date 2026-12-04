@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::{Buf as _, Bytes, BytesMut};
 use futures_core::Stream;
-use futures_util::{stream::FuturesUnordered, StreamExt as _};
+use futures_util::StreamExt as _;
 use http::{Method, StatusCode, Version};
 use tokio::io::{
     split, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadHalf, WriteHalf,
@@ -1182,7 +1182,7 @@ pub struct Http1Pool<C> {
     entries: Mutex<HashMap<PoolKey, PoolEntry>>,
 }
 
-const MAX_CONNECTIONS_PER_KEY: usize = 5;
+const MAX_POOLED_CONNECTIONS_PER_KEY: usize = 5;
 
 struct PoolEntry {
     clients: Vec<Http1Client>,
@@ -1206,7 +1206,6 @@ struct ClientReservation {
 
 enum PoolChoice {
     Reserved(ClientReservation),
-    Wait(Vec<Http1Client>),
     Connect(Arc<Mutex<()>>),
 }
 
@@ -1243,32 +1242,6 @@ where
                     let client = reservation.client.clone();
                     let outcome = client.send_reserved(request, reservation.permit).await;
                     (client, outcome, reservation.reused)
-                }
-                PoolChoice::Wait(clients) => {
-                    // A slow response must not pin a queued request to its
-                    // connection while another becomes idle. Wait on the
-                    // bounded per-origin set: semaphore queues wake only the
-                    // next waiter, rather than broadcasting to every request.
-                    let mut available: FuturesUnordered<_> = clients
-                        .into_iter()
-                        .map(|client| async move {
-                            let permit = Arc::clone(&client.availability).acquire_owned().await;
-                            (client, permit)
-                        })
-                        .collect();
-                    let Some((client, permit)) = available.next().await else {
-                        continue;
-                    };
-                    // Cancel the other reservations before sending. Dropping
-                    // this request also removes all its semaphore waiters and
-                    // returns any permit already assigned by a concurrent wake.
-                    drop(available);
-                    let Ok(permit) = permit else {
-                        self.remove_if_current(&key, &client).await;
-                        continue;
-                    };
-                    let outcome = client.send_reserved(request, permit).await;
-                    (client, outcome, true)
                 }
                 PoolChoice::Connect(_) => unreachable!("acquire resolves connection choices"),
             };
@@ -1323,13 +1296,19 @@ where
                     "new HTTP/1 connection closed before accepting the request",
                 )
             })?;
-        self.entries
-            .lock()
-            .await
-            .entry(key.clone())
-            .or_default()
-            .clients
-            .push(client.clone());
+        {
+            let mut entries = self.entries.lock().await;
+            let clients = &mut entries.entry(key.clone()).or_default().clients;
+            if clients.len() >= MAX_POOLED_CONNECTIONS_PER_KEY {
+                // A pool bounds connections retained for reuse, not concurrent
+                // downloads. Removing our handle leaves an active driver and
+                // its response body alive; it closes after that response rather
+                // than returning to this pool. A stalled consumer therefore
+                // cannot make unrelated requests wait for an upstream slot.
+                clients.remove(0);
+            }
+            clients.push(client.clone());
+        }
         Ok(PoolChoice::Reserved(ClientReservation {
             client,
             permit,
@@ -1378,8 +1357,5 @@ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
     }) {
         return PoolChoice::Reserved(reservation);
     }
-    if entry.clients.len() < MAX_CONNECTIONS_PER_KEY {
-        return PoolChoice::Connect(Arc::clone(&entry.connect_lock));
-    }
-    PoolChoice::Wait(entry.clients.clone())
+    PoolChoice::Connect(Arc::clone(&entry.connect_lock))
 }

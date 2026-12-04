@@ -546,7 +546,14 @@ fn spawn_udp_exchange(
 ) {
     tokio::spawn(async move {
         let response = if destination.port() == 53 {
-            dns::resolve_packet(request, dns_config, dns::ForwardAll, event_tx).await
+            dns::resolve_packet(
+                request,
+                dns_config,
+                dns::ForwardAll,
+                event_tx,
+                dns::DnsTransport::Udp,
+            )
+            .await
         } else {
             udp::exchange(source, destination, request, event_tx).await
         };
@@ -905,7 +912,7 @@ impl HttpService for WireGuardH3Service {
                     tracing::debug!("WireGuard HTTP/3 upstream failed: {error}");
                     Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         bytes::Bytes::from_static(b"Bad Gateway"),
                     ))
                 }

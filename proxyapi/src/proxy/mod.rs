@@ -16,6 +16,7 @@ use std::{error::Error as StdError, future::Future, net::SocketAddr, path::PathB
 
 use http::Uri;
 use proxyapi_models::ProxiedRequest;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -149,7 +150,7 @@ pub enum ProxyMode {
     },
     /// SOCKS5 listener with HTTP/HTTPS inspection and raw TCP fallback.
     Socks5,
-    /// UDP DNS inspection/override mode.
+    /// UDP and TCP DNS inspection/override mode.
     Dns { config: DnsConfig },
     /// Raw UDP request/response inspection through a fixed target.
     Udp { target: SocketAddr },
@@ -478,7 +479,7 @@ impl Proxy {
                                 self.config.addr,
                             ));
                         }
-                        ProxyMode::Dns { .. } => unreachable!("DNS mode uses its UDP serve loop"),
+                        ProxyMode::Dns { .. } => unreachable!("DNS mode uses its own serve loop"),
                         ProxyMode::Udp { .. } => unreachable!("UDP mode uses its datagram loop"),
                         ProxyMode::WireGuard { .. } => {
                             unreachable!("WireGuard mode uses its UDP serve loop")
@@ -695,6 +696,49 @@ impl Proxy {
         )
         .await
         .map_err(Error::Io)
+    }
+
+    /// Serve DNS queries from one connection the caller has already
+    /// established, with a custom [`DnsHandler`], until the peer closes it or
+    /// the `shutdown` future resolves.
+    ///
+    /// Messages are framed as over TCP: each one is preceded by its length as
+    /// two bytes (RFC 1035 section 4.2.2). `io` can be any bidirectional byte
+    /// stream, such as a [`TcpStream`], a [`UnixStream`], or a child process's
+    /// stdout and stdin combined with [`tokio::io::join`]. Queries are resolved
+    /// concurrently and forwarded over TCP. Answers are written as they
+    /// complete, possibly out of order: match them to queries by ID. At most 64
+    /// queries are resolved at once, and no query is read while an answer
+    /// cannot be written, so the peer must keep reading answers while it sends
+    /// queries.
+    ///
+    /// Unlike connections accepted by [`Proxy::start_with_dns_handler`], this
+    /// connection is never closed for being idle: the caller decides how long
+    /// it lives. [`ProxyConfig::addr`] is ignored. Returns an error if the
+    /// connection fails or ends mid-message.
+    ///
+    /// Only [`ProxyMode::Dns`] is supported.
+    pub async fn serve_connection_with_dns_handler<S, H>(
+        self,
+        io: S,
+        handler: H,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), Error>
+    where
+        S: AsyncRead + AsyncWrite,
+        H: DnsHandler,
+    {
+        let ProxyMode::Dns { config } = self.config.mode else {
+            return Err(Error::Other(
+                "serve_connection_with_dns_handler is only supported in DNS mode".to_owned(),
+            ));
+        };
+        tokio::select! {
+            served = dns::serve_connection(io, config, handler, self.config.event_tx, None) => {
+                served.map_err(Error::Io)
+            }
+            () = shutdown => Ok(()),
+        }
     }
 }
 
