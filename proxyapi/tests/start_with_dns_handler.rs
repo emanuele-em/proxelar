@@ -14,10 +14,13 @@ use proxyapi::{
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
+mod support;
+use support::isolated_loopback_addr;
+
 #[tokio::test]
 async fn test_start_with_dns_handler_filters_queries() {
     let upstream = start_upstream_resolver().await;
-    let addr = reserve_loopback_addr().await;
+    let addr = isolated_loopback_addr();
     let (event_tx, mut event_rx) = mpsc::channel(64);
     let proxy = Proxy::new(dns_config(addr, upstream, event_tx));
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -182,11 +185,6 @@ async fn start_upstream_resolver() -> SocketAddr {
         }
     });
     addr
-}
-
-async fn reserve_loopback_addr() -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.local_addr().unwrap()
 }
 
 /// Send `packet` until a response with the same transaction ID arrives.
