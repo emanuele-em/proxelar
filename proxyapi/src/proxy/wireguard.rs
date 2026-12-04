@@ -912,7 +912,7 @@ impl HttpService for WireGuardH3Service {
                     tracing::debug!("WireGuard HTTP/3 upstream failed: {error}");
                     Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         bytes::Bytes::from_static(b"Bad Gateway"),
                     ))
                 }

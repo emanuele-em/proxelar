@@ -241,6 +241,13 @@ async fn native_interception_reads_policy_for_requests_and_replays() {
         ("POST", 403, "blocked by policy"),
     ] {
         let response = send_raw_request(addr, format!("{method} http://{origin}/policy HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        // A blocked request is the policy's answer, not a proxy failure.
+        assert!(
+            !response
+                .to_ascii_lowercase()
+                .contains("x-proxelar-proxy-error"),
+            "{response}"
+        );
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "{response}"
@@ -1392,6 +1399,12 @@ async fn forward_proxy_serves_certificate_page_for_direct_and_proxelar_requests(
 async fn forward_proxy_returns_502_when_upstream_connection_fails() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let unused_upstream = isolated_loopback_addr();
+    // Compare the OS's actual diagnostic: Windows and Unix describe the same
+    // refused connection differently, and the proxy must preserve either one.
+    let expected_error = TcpStream::connect(unused_upstream)
+        .await
+        .unwrap_err()
+        .to_string();
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
     let raw_response = send_raw_request(
@@ -1418,6 +1431,11 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
             assert!(!cancelled);
             assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
             assert_eq!(response.body().as_ref(), b"Bad Gateway");
+            let diagnostic =
+                std::str::from_utf8(response.headers().get("x-proxelar-proxy-error").unwrap())
+                    .unwrap();
+            assert_eq!(diagnostic, expected_error);
+            assert_response_header(&raw_response, "x-proxelar-proxy-error", diagnostic);
         }
         other => panic!("expected RequestComplete event, got {other:?}"),
     }

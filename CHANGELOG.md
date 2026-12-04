@@ -9,13 +9,19 @@
 
 ### New features
 
-- **DNS over TCP:** DNS mode now also answers queries over TCP, on the same port as UDP, and forwards them to the upstream resolver over TCP. A client that gets a truncated UDP answer can retry over TCP and get the whole answer through the same handler. Queries on one connection are answered as they complete, possibly out of order, and a connection that stays idle for 30 seconds is closed. See the `dns_allowlist` example.
+- **Proxy errors marked in a header:** error responses that Proxelar generates itself, such as a `502` when the upstream connection fails, carry `x-proxelar-proxy-error` with the underlying error, or the status text when there is none. Clients can tell them from the same status sent by the origin. Responses from the origin, route rules, Lua scripts and blocked interceptions are left unchanged.
+- **Proxelar's TUI in your application:** `proxelar::tui::run` shows the traffic of a proxy you run with `proxyapi`, with the same inspection, interception and replay as the `proxelar` command. `InterceptConfig::intercept` is now public, so an application can combine its own interception callback with decisions made in the TUI.
+- **DNS over TCP:** DNS mode now also answers queries over TCP, on the same port as UDP, and forwards them to the upstream resolver over TCP, opening one upstream connection per query. A client that gets a truncated UDP answer can retry over TCP and get the whole answer through the same handler. Queries on one connection are answered as they complete, possibly out of order, and a connection that stays idle for 30 seconds is closed. See the `dns_allowlist` example.
 - **DNS over a connection you provide:** `Proxy::serve_connection_with_dns_handler` serves length-prefixed DNS queries, as sent over TCP, on one connection you already have: a TCP or Unix stream, or a child process's stdout and stdin combined with `tokio::io::join`. You decide how long that connection lives: it is never closed for being idle.
+
+### Bug fixes
+
+- Fixed the TUI traffic table showing the size of the stored preview instead of the whole response when bodies are captured to disk or exceed the capture limit. Replayed requests with a capture limit now count the whole response too.
 
 ### Updating from 0.8
 
 - **`DnsConfig` is now `#[non_exhaustive]`:** build it with `DnsConfig::new` and set its fields, so new DNS options are not breaking changes.
-- **DNS mode needs an explicit port:** it listens on UDP and TCP on the same port, so an address with port 0 is rejected.
+- **DNS mode also needs its TCP port:** it listens on UDP and TCP on the same port, so it fails to start when that TCP port is in use, and an address with port 0 is rejected.
 
 ## [0.8.0] - 2026-12-02
 

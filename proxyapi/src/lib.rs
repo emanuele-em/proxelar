@@ -158,6 +158,9 @@ pub trait HttpHandler: Clone + Send + Sync + 'static {
     /// upgrades.
     ///
     /// The default builds the response without capture side effects.
+    /// Generated 4xx and 5xx responses include `x-proxelar-proxy-error`.
+    /// A supplied value is preserved; otherwise it contains the HTTP reason
+    /// phrase, or the numeric status for an unregistered status code.
     fn synthetic_protocol_response(
         &mut self,
         status: http::StatusCode,
