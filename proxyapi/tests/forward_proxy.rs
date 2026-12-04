@@ -241,6 +241,13 @@ async fn native_interception_reads_policy_for_requests_and_replays() {
         ("POST", 403, "blocked by policy"),
     ] {
         let response = send_raw_request(addr, format!("{method} http://{origin}/policy HTTP/1.1\r\nHost: {origin}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        // A blocked request is the policy's answer, not a proxy failure.
+        assert!(
+            !response
+                .to_ascii_lowercase()
+                .contains("x-proxelar-proxy-error"),
+            "{response}"
+        );
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "{response}"
