@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -23,6 +24,20 @@ const MAX_IN_FLIGHT: usize = 64;
 /// the proxy closes its connection. RFC 7766 section 6.2.3 asks servers to
 /// close idle connections and leaves the value to them.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the upstream resolver has to accept a TCP connection, or to
+/// answer a query.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Idle upstream TCP connections kept for reuse: enough for every query one
+/// client connection can have in flight.
+const MAX_IDLE_UPSTREAM_CONNECTIONS: usize = MAX_IN_FLIGHT;
+
+/// How long an upstream TCP connection may stay unused and still be reused,
+/// as in CoreDNS's `forward` plugin. Resolvers commonly close idle clients
+/// after 30 seconds, so a reused connection is rarely one the resolver is
+/// closing; [`TcpUpstream::forward`] retries a query that meets one.
+const UPSTREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Trait for filtering queries in DNS proxy mode.
 ///
@@ -66,10 +81,11 @@ impl DnsHandler for ForwardAll {
 /// Transport a client query arrived on. Queries are forwarded to the
 /// upstream resolver over the same transport, so a client that retries a
 /// truncated UDP answer over TCP gets the full answer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub(crate) enum DnsTransport {
     Udp,
-    Tcp,
+    /// Forwarded over these connections to the upstream resolver.
+    Tcp(Arc<TcpUpstream>),
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +140,7 @@ pub async fn serve<H: DnsHandler>(
         "DNS proxy listening on {address} over UDP and TCP, upstream {}",
         config.upstream
     );
+    let tcp_upstream = Arc::new(TcpUpstream::new(config.upstream));
     tokio::pin!(shutdown);
     let mut buffer = vec![0_u8; 65_535];
     loop {
@@ -154,12 +171,14 @@ pub async fn serve<H: DnsHandler>(
                 super::disable_nagle(&stream);
                 super::limit_unsent_bytes(&stream);
                 let config = config.clone();
+                let tcp_upstream = Arc::clone(&tcp_upstream);
                 let event_tx = event_tx.clone();
                 let handler = handler.clone();
                 tokio::spawn(async move {
                     let served = serve_connection(
                         stream,
                         config,
+                        tcp_upstream,
                         handler,
                         event_tx,
                         Some(TCP_IDLE_TIMEOUT),
@@ -204,6 +223,7 @@ async fn handle_packet<H: DnsHandler>(
 pub(crate) async fn serve_connection<S, H>(
     io: S,
     config: DnsConfig,
+    upstream: Arc<TcpUpstream>,
     handler: H,
     event_tx: mpsc::Sender<ProxyEvent>,
     idle_timeout: Option<Duration>,
@@ -231,7 +251,7 @@ where
                         config.clone(),
                         handler.clone(),
                         event_tx.clone(),
-                        DnsTransport::Tcp,
+                        DnsTransport::Tcp(Arc::clone(&upstream)),
                     ));
                     deadline = None;
                     if resolves.len() < MAX_IN_FLIGHT {
@@ -328,7 +348,7 @@ pub(crate) async fn resolve_packet<H: DnsHandler>(
             DnsDecision::Forward => {
                 let response = match arrival {
                     DnsTransport::Udp => forward(&packet, config.upstream).await?,
-                    DnsTransport::Tcp => forward_tcp(&packet, config.upstream).await?,
+                    DnsTransport::Tcp(upstream) => upstream.forward(&packet, &query).await?,
                 };
                 let answers = parse_answers(&response).unwrap_or_default();
                 (response, answers, false)
@@ -358,29 +378,170 @@ async fn forward(packet: &[u8], upstream: SocketAddr) -> std::io::Result<Vec<u8>
     socket.connect(upstream).await?;
     socket.send(packet).await?;
     let mut response = vec![0_u8; 65_535];
-    let length = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut response))
+    let length = tokio::time::timeout(UPSTREAM_TIMEOUT, socket.recv(&mut response))
         .await
         .map_err(|_| upstream_timeout())??;
     response.truncate(length);
     Ok(response)
 }
 
-/// Forwards one query over a new TCP connection and reads its response.
+/// TCP connections to the upstream resolver, kept open between queries
+/// (RFC 7766 section 6.2.1).
 ///
-/// Each query costs a handshake and a socket in TIME_WAIT, and holds its own
-/// upstream connection while in flight. Pipelining over a few reused
-/// connections (RFC 7766 section 6.2.1) would lift that, at the cost of
-/// rewriting query IDs and reconnecting.
-async fn forward_tcp(packet: &[u8], upstream: SocketAddr) -> std::io::Result<Vec<u8>> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(upstream))
-        .await
-        .map_err(|_| upstream_timeout())??;
-    write_frame(&mut stream, packet).await?;
-    let response = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
-        .await
-        .map_err(|_| upstream_timeout())??
-        .ok_or_else(|| invalid("DNS upstream closed without a response"))?;
-    Ok(response)
+/// A connection carries one query at a time, as in CoreDNS and dnsmasq, and
+/// concurrent queries use separate connections. A response can then only
+/// belong to the query on its connection: query IDs are not rewritten, and
+/// a connection that fails or times out is dropped rather than left to
+/// deliver a late answer to the next query. Without reuse, every query cost
+/// a handshake and a local port held in TIME_WAIT for a minute or more,
+/// which a few hundred queries a second exhaust.
+///
+/// Idle connections are checked when a query takes one, not by a timer. One
+/// the resolver closes in the meantime stays open on this side until then,
+/// or until the proxy stops.
+pub(crate) struct TcpUpstream {
+    address: SocketAddr,
+    /// Oldest first.
+    idle: Mutex<VecDeque<IdleConnection>>,
+}
+
+struct IdleConnection {
+    stream: TcpStream,
+    since: Instant,
+}
+
+impl TcpUpstream {
+    pub(crate) fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            idle: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Forwards `packet`, the parsed `query`, and returns the response.
+    async fn forward(&self, packet: &[u8], query: &Query) -> std::io::Result<Vec<u8>> {
+        if let Some(stream) = self.take_idle() {
+            match exchange(stream, packet, query).await {
+                Ok((stream, response)) => {
+                    self.put_idle(stream);
+                    return Ok(response);
+                }
+                // The resolver can close an idle connection just as it is
+                // reused. Sending a query again is harmless, so retry once,
+                // on a new connection, as hickory-resolver does.
+                Err(error) if connection_closed(&error) => {
+                    tracing::debug!("Reused DNS upstream connection closed, reconnecting: {error}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let stream = tokio::time::timeout(UPSTREAM_TIMEOUT, TcpStream::connect(self.address))
+            .await
+            .map_err(|_| upstream_timeout())??;
+        super::disable_nagle(&stream);
+        let (stream, response) = exchange(stream, packet, query).await?;
+        self.put_idle(stream);
+        Ok(response)
+    }
+
+    /// Takes the most recently used idle connection that is still open.
+    /// Using the newest first lets connections beyond the current load
+    /// expire.
+    fn take_idle(&self) -> Option<TcpStream> {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        while let Some(connection) = idle.pop_back() {
+            if connection.since.elapsed() >= UPSTREAM_IDLE_TIMEOUT {
+                // Every older connection has expired too.
+                idle.clear();
+                return None;
+            }
+            if is_open(&connection.stream) {
+                return Some(connection.stream);
+            }
+        }
+        None
+    }
+
+    fn put_idle(&self, stream: TcpStream) {
+        let mut idle = self.idle.lock().unwrap_or_else(|error| error.into_inner());
+        while idle
+            .front()
+            .is_some_and(|connection| connection.since.elapsed() >= UPSTREAM_IDLE_TIMEOUT)
+        {
+            idle.pop_front();
+        }
+        if idle.len() == MAX_IDLE_UPSTREAM_CONNECTIONS {
+            idle.pop_front();
+        }
+        idle.push_back(IdleConnection {
+            stream,
+            since: Instant::now(),
+        });
+    }
+}
+
+/// Sends one query on `stream` and reads its response. The stream is handed
+/// back for reuse only with a response that answers this query.
+async fn exchange(
+    mut stream: TcpStream,
+    packet: &[u8],
+    query: &Query,
+) -> std::io::Result<(TcpStream, Vec<u8>)> {
+    let response = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+        write_frame(&mut stream, packet).await?;
+        read_frame(&mut stream).await?.ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "DNS upstream closed without a response",
+            )
+        })
+    })
+    .await
+    .map_err(|_| upstream_timeout())??;
+    if !answers(packet, query, &response) {
+        return Err(invalid("DNS upstream response does not match the query"));
+    }
+    Ok((stream, response))
+}
+
+/// Whether an idle connection can carry another query: the resolver has
+/// neither closed it nor sent anything unasked.
+fn is_open(stream: &TcpStream) -> bool {
+    matches!(stream.try_read(&mut [0; 1]), Err(error) if error.kind() == ErrorKind::WouldBlock)
+}
+
+/// Whether `error` means the resolver closed the connection, rather than
+/// failing to answer in time or answering wrongly.
+fn connection_closed(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+/// Whether `response` answers `packet`, whose parsed form is `query`: same
+/// ID, the QR bit set, and the same question, with the name compared
+/// without ASCII case. A response without a question, which resolvers may
+/// send with FORMERR, is matched on its ID alone.
+fn answers(packet: &[u8], query: &Query, response: &[u8]) -> bool {
+    if response.len() < 12 || response[..2] != packet[..2] || response[2] & 0x80 == 0 {
+        return false;
+    }
+    let name_end = query.question_end - 4;
+    match u16::from_be_bytes([response[4], response[5]]) {
+        0 => true,
+        1 => response
+            .get(12..query.question_end)
+            .is_some_and(|question| {
+                question[..name_end - 12].eq_ignore_ascii_case(&packet[12..name_end])
+                    && question[name_end - 12..] == packet[name_end..query.question_end]
+            }),
+        _ => false,
+    }
 }
 
 /// Reads one TCP-framed DNS message (RFC 1035 section 4.2.2).
@@ -575,6 +736,7 @@ fn invalid(message: &'static str) -> std::io::Error {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn query(name: &str, query_type: u16) -> Vec<u8> {
         let mut packet = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -860,40 +1022,198 @@ mod tests {
         );
     }
 
-    /// Accepts one framed query over TCP and answers with QR set.
-    async fn tcp_upstream_echo() -> SocketAddr {
+    /// A TCP resolver that answers the `query`-th query (from 0) on the
+    /// `connection`-th connection it accepted with `reply`, or closes that
+    /// connection when `reply` returns `None`. Returns its address and the
+    /// number of connections it has accepted.
+    async fn tcp_resolver(
+        reply: fn(connection: usize, query: usize, packet: Vec<u8>) -> Option<Vec<u8>>,
+    ) -> (SocketAddr, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let frame = read_frame(&mut stream)
-                .await
-                .unwrap()
-                .expect("one framed query");
-            let parsed = parse_query(&frame).unwrap();
-            assert_eq!(parsed.name.to_string(), "example.test");
-            let mut response = frame;
-            response[2] |= 0x80; // QR
-            write_frame(&mut stream, &response).await.unwrap();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let connection = counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    for query in 0.. {
+                        let Ok(Some(packet)) = read_frame(&mut stream).await else {
+                            return;
+                        };
+                        let Some(response) = reply(connection, query, packet) else {
+                            return;
+                        };
+                        write_frame(&mut stream, &response).await.unwrap();
+                    }
+                });
+            }
         });
-        address
+        (address, accepted)
+    }
+
+    /// Answers a query by echoing it with the QR bit set.
+    fn echo(mut packet: Vec<u8>) -> Vec<u8> {
+        packet[2] |= 0x80;
+        packet
+    }
+
+    async fn forward_tcp(upstream: &Arc<TcpUpstream>, name: &str) -> std::io::Result<Vec<u8>> {
+        let (event_tx, _events) = mpsc::channel(4);
+        resolve_packet(
+            query(name, 1),
+            DnsConfig::new(upstream.address),
+            ForwardAll,
+            event_tx,
+            DnsTransport::Tcp(Arc::clone(upstream)),
+        )
+        .await
+    }
+
+    fn accepted(counter: &AtomicUsize) -> usize {
+        counter.load(Ordering::SeqCst)
     }
 
     #[tokio::test]
-    async fn tcp_queries_are_forwarded_over_tcp() {
-        let upstream = tcp_upstream_echo().await;
-        let config = DnsConfig::new(upstream);
-        let (event_tx, _event_rx) = mpsc::channel(4);
-        let response = resolve_packet(
-            query("example.test", 1),
-            config,
-            ForwardAll,
-            event_tx,
-            DnsTransport::Tcp,
-        )
+    async fn tcp_queries_reuse_one_upstream_connection() {
+        let (address, connections) = tcp_resolver(|_, _, packet| Some(echo(packet))).await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        for name in ["a.test", "b.test", "c.test"] {
+            let response = forward_tcp(&upstream, name).await.unwrap();
+            assert_eq!(response, echo(query(name, 1)));
+        }
+        assert_eq!(accepted(&connections), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_tcp_queries_use_separate_upstream_connections() {
+        let (address, connections) = tcp_resolver(|_, _, packet| Some(echo(packet))).await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        for _ in 0..2 {
+            let (first, second) = tokio::join!(
+                forward_tcp(&upstream, "a.test"),
+                forward_tcp(&upstream, "b.test")
+            );
+            assert_eq!(first.unwrap(), echo(query("a.test", 1)));
+            assert_eq!(second.unwrap(), echo(query("b.test", 1)));
+            // The second round reuses both connections.
+            assert_eq!(accepted(&connections), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_query_is_retried_once_when_a_reused_connection_closes() {
+        // The first connection answers one query and closes on the next.
+        let (address, connections) = tcp_resolver(|connection, query, packet| {
+            (connection > 0 || query == 0).then(|| echo(packet))
+        })
+        .await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        forward_tcp(&upstream, "a.test").await.unwrap();
+        let response = forward_tcp(&upstream, "b.test").await.unwrap();
+        assert_eq!(response, echo(query("b.test", 1)));
+        assert_eq!(accepted(&connections), 2);
+    }
+
+    #[tokio::test]
+    async fn tcp_query_on_a_new_connection_is_not_retried() {
+        let (address, connections) = tcp_resolver(|_, _, _| None).await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        let error = forward_tcp(&upstream, "a.test").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(accepted(&connections), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_tcp_answer_fails_and_its_connection_is_not_reused() {
+        // The first connection answers with another query's ID.
+        let (address, connections) = tcp_resolver(|connection, _, packet| {
+            let mut response = echo(packet);
+            if connection == 0 {
+                response[1] ^= 1;
+            }
+            Some(response)
+        })
+        .await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        let error = forward_tcp(&upstream, "a.test").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        forward_tcp(&upstream, "b.test").await.unwrap();
+        assert_eq!(accepted(&connections), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_idle_tcp_upstream_connections_are_not_reused() {
+        let (address, connections) = tcp_resolver(|_, _, packet| Some(echo(packet))).await;
+        let upstream = Arc::new(TcpUpstream::new(address));
+        forward_tcp(&upstream, "a.test").await.unwrap();
+        upstream.idle.lock().unwrap().back_mut().unwrap().since -= UPSTREAM_IDLE_TIMEOUT;
+        forward_tcp(&upstream, "b.test").await.unwrap();
+        assert_eq!(accepted(&connections), 2);
+        assert_eq!(upstream.idle.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_upstream_keeps_a_bounded_number_of_idle_connections() {
+        let (address, _) = tcp_resolver(|_, _, packet| Some(echo(packet))).await;
+        let upstream = TcpUpstream::new(address);
+        for _ in 0..=MAX_IDLE_UPSTREAM_CONNECTIONS {
+            upstream.put_idle(TcpStream::connect(address).await.unwrap());
+        }
+        assert_eq!(
+            upstream.idle.lock().unwrap().len(),
+            MAX_IDLE_UPSTREAM_CONNECTIONS
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_connections_closed_by_the_resolver_are_not_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        assert!(is_open(&stream));
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while is_open(&stream) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap();
-        assert_eq!(response[2] & 0x80, 0x80);
+        .expect("a closed connection is still reported open");
+    }
+
+    #[test]
+    fn responses_must_answer_their_query() {
+        let packet = query("Example.test", 65);
+        let parsed = parse_query(&packet).unwrap();
+        let answers_with = |edit: fn(&mut Vec<u8>)| {
+            let mut response = echo(packet.clone());
+            edit(&mut response);
+            answers(&packet, &parsed, &response)
+        };
+        assert!(answers_with(|_| {}));
+        // Resolvers may change the case of the name (draft-vixie-dnsext-dns0x20).
+        assert!(answers_with(|response| response[13] = b'e'));
+        // FORMERR without a question.
+        assert!(answers_with(|response| {
+            response[5] = 0;
+            response.truncate(12);
+        }));
+
+        assert!(!answers_with(|response| response[2] &= 0x7f));
+        assert!(!answers_with(|response| response[1] ^= 1));
+        assert!(!answers_with(|response| response[14] = b'y'));
+        // The type is compared exactly: 65 (HTTPS) is not 97.
+        assert!(!answers_with(|response| {
+            let type_low = response.len() - 3;
+            response[type_low] = 97;
+        }));
+        assert!(!answers_with(|response| response.truncate(20)));
+        assert!(!answers_with(|response| response[5] = 2));
+        assert!(!answers(&packet, &parsed, &packet[..11]));
     }
 
     #[tokio::test]
@@ -1000,9 +1320,11 @@ mod tests {
     ) -> Connection {
         let (client, server) = tokio::io::duplex(buffer);
         let (event_tx, events) = mpsc::channel(256);
+        let upstream = Arc::new(TcpUpstream::new(config.upstream));
         let task = tokio::spawn(serve_connection(
             server,
             config,
+            upstream,
             handler,
             event_tx,
             idle_timeout,

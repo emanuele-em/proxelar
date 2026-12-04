@@ -706,7 +706,8 @@ impl Proxy {
     /// two bytes (RFC 1035 section 4.2.2). `io` can be any bidirectional byte
     /// stream, such as a [`TcpStream`], a [`UnixStream`], or a child process's
     /// stdout and stdin combined with [`tokio::io::join`]. Queries are resolved
-    /// concurrently and forwarded over TCP. Answers are written as they
+    /// concurrently and forwarded over TCP, on upstream connections reused for
+    /// as long as `io` is served. Answers are written as they
     /// complete, possibly out of order: match them to queries by ID. At most 64
     /// queries are resolved at once, and no query is read while an answer
     /// cannot be written, so the peer must keep reading answers while it sends
@@ -733,8 +734,9 @@ impl Proxy {
                 "serve_connection_with_dns_handler is only supported in DNS mode".to_owned(),
             ));
         };
+        let upstream = Arc::new(dns::TcpUpstream::new(config.upstream));
         tokio::select! {
-            served = dns::serve_connection(io, config, handler, self.config.event_tx, None) => {
+            served = dns::serve_connection(io, config, upstream, handler, self.config.event_tx, None) => {
                 served.map_err(Error::Io)
             }
             () = shutdown => Ok(()),
