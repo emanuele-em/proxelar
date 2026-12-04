@@ -9,6 +9,7 @@
 
 ### New features
 
+- **Proxy errors marked in a header:** error responses that Proxelar generates itself, such as a `502` when the upstream connection fails, carry `x-proxelar-proxy-error` with the underlying error, or the status text when there is none. Clients can tell them from the same status sent by the origin. Responses from the origin, route rules, Lua scripts and blocked interceptions are left unchanged.
 - **Proxelar's TUI in your application:** `proxelar::tui::run` shows the traffic of a proxy you run with `proxyapi`, with the same inspection, interception and replay as the `proxelar` command. `InterceptConfig::intercept` is now public, so an application can combine its own interception callback with decisions made in the TUI.
 
 ### Bug fixes
