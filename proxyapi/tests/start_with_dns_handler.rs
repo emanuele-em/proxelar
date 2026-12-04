@@ -1,7 +1,9 @@
-//! Integration tests for [`Proxy::start_with_dns_handler`].
+//! Integration tests for [`Proxy::start_with_dns_handler`] and
+//! [`Proxy::serve_connection_with_dns_handler`].
 //!
 //! These tests start a real DNS proxy with a custom [`DnsHandler`] and
-//! assert behavior through a local upstream resolver and a UDP client.
+//! assert behavior through a local upstream resolver and a UDP client,
+//! or a connection the test hands to the proxy.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,7 +13,8 @@ use proxyapi::{
     DnsConfig, DnsDecision, DnsHandler, DnsName, Proxy, ProxyConfig, ProxyEvent, ProxyMode,
     UpstreamTlsConfig,
 };
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 mod support;
@@ -116,6 +119,72 @@ async fn test_start_with_dns_handler_rejects_non_dns_mode() {
     );
 }
 
+#[tokio::test]
+async fn test_serve_connection_with_dns_handler_until_shutdown() {
+    let upstream = start_tcp_upstream_resolver().await;
+    let (event_tx, _event_rx) = mpsc::channel(64);
+    // Ignored: the proxy binds nothing.
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let proxy = Proxy::new(dns_config(addr, upstream, event_tx));
+    // Two one-way pipes, like the stdout and stdin of a child process.
+    let (stdout, mut queries) = tokio::io::simplex(4096);
+    let (mut answers, stdin) = tokio::io::simplex(4096);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(proxy.serve_connection_with_dns_handler(
+        tokio::io::join(stdout, stdin),
+        AllowNameHandler("allowed.example.test".parse().unwrap()),
+        async {
+            shutdown_rx.await.ok();
+        },
+    ));
+
+    write_frame(&mut queries, &query(1, "allowed.example.test")).await;
+    write_frame(&mut queries, &query(2, "blocked.example.test")).await;
+    let mut responses = HashMap::new();
+    for _ in 0..2 {
+        let response = read_frame(&mut answers).await;
+        responses.insert(u16::from_be_bytes([response[0], response[1]]), response);
+    }
+    assert_eq!(
+        responses[&1][3] & 0x0f,
+        0,
+        "allowed query should be NOERROR"
+    );
+    assert_eq!(&responses[&1][6..8], &[0, 1], "upstream answer expected");
+    assert_eq!(
+        responses[&2][3] & 0x0f,
+        3,
+        "blocked query should be NXDOMAIN"
+    );
+
+    let _ = shutdown_tx.send(());
+    let served = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("connection still served after shutdown");
+    assert!(served.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn test_serve_connection_with_dns_handler_rejects_non_dns_mode() {
+    let (event_tx, _event_rx) = mpsc::channel(1);
+    let mut config = dns_config(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        event_tx,
+    );
+    config.mode = ProxyMode::Forward;
+    let (io, _peer) = tokio::io::duplex(64);
+
+    let error = Proxy::new(config)
+        .serve_connection_with_dns_handler(io, AllowNameHandler(".".parse().unwrap()), async {})
+        .await
+        .expect_err("non-DNS mode should fail before serving");
+    assert!(
+        error.to_string().contains("DNS mode"),
+        "unexpected error: {error}"
+    );
+}
+
 /// Allows a domain and its subdomains, case-insensitively.
 #[derive(Clone)]
 struct AllowNameHandler(DnsName);
@@ -176,15 +245,54 @@ async fn start_upstream_resolver() -> SocketAddr {
     tokio::spawn(async move {
         let mut buffer = [0_u8; 512];
         while let Ok((length, client)) = socket.recv_from(&mut buffer).await {
-            let mut response = buffer[..length].to_vec();
-            response[2] |= 0x80; // QR
-            response[3] |= 0x80; // RA
-            response[7] = 1; // ANCOUNT
-            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]);
-            let _ = socket.send_to(&response, client).await;
+            let _ = socket.send_to(&answer(&buffer[..length]), client).await;
         }
     });
     addr
+}
+
+/// Like [`start_upstream_resolver`], over TCP.
+async fn start_tcp_upstream_resolver() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let query = read_frame(&mut stream).await;
+                write_frame(&mut stream, &answer(&query)).await;
+            });
+        }
+    });
+    addr
+}
+
+fn answer(query: &[u8]) -> Vec<u8> {
+    let mut response = query.to_vec();
+    response[2] |= 0x80; // QR
+    response[3] |= 0x80; // RA
+    response[7] = 1; // ANCOUNT
+    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]);
+    response
+}
+
+/// Write one DNS message with its two-byte length prefix.
+async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, message: &[u8]) {
+    let mut frame = u16::try_from(message.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend_from_slice(message);
+    stream.write_all(&frame).await.unwrap();
+}
+
+/// Read one length-prefixed DNS message. Fails instead of hanging.
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+    let read = async {
+        let length = stream.read_u16().await.unwrap();
+        let mut message = vec![0_u8; usize::from(length)];
+        stream.read_exact(&mut message).await.unwrap();
+        message
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("no DNS message in time")
 }
 
 /// Send `packet` until a response with the same transaction ID arrives.
