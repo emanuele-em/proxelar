@@ -101,12 +101,22 @@ impl InterceptConfig {
         })
     }
 
-    pub(crate) async fn intercept(
+    /// Await a callback or interactive decision for this request.
+    ///
+    /// Call when [`Self::is_enabled`] is true. This lets an application compose
+    /// interactive inspection with its own interception callback while keeping
+    /// UI toggles independent of that callback. Interactive requests are sent
+    /// through the same event channel used by the TUI.
+    ///
+    /// # Errors
+    /// Returns the underlying error text in [`crate::Error::Other`] if the
+    /// decision sender closes or the decision times out.
+    pub async fn intercept(
         &self,
         id: u64,
         request: ProxiedRequest,
         events: &mpsc::Sender<crate::ProxyEvent>,
-    ) -> Result<InterceptDecision, ()> {
+    ) -> Result<InterceptDecision, crate::Error> {
         if let Some(handler) = &self.handler {
             return Ok(handler(id, request).await);
         }
@@ -124,10 +134,10 @@ impl InterceptConfig {
             tracing::warn!("Event channel full, skipping intercept for id={id}");
             return Ok(InterceptDecision::Forward);
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(300), receiver).await {
-            Ok(Ok(decision)) => Ok(decision),
-            _ => Err(()),
-        }
+        tokio::time::timeout(std::time::Duration::from_secs(300), receiver)
+            .await
+            .map_err(|error| crate::Error::Other(error.to_string()))?
+            .map_err(|error| crate::Error::Other(error.to_string()))
     }
 
     /// Returns `true` if intercept mode is currently enabled.

@@ -1,8 +1,6 @@
 //! `~/.proxelar/config.toml` and theme resolution precedence.
 
-use crate::theme::{
-    apply_color_overrides, built_in_theme_names_display, is_dark_mode, resolve_theme_name, Theme,
-};
+use crate::theme::{apply_color_overrides, built_in_theme_names, resolve_theme_name, Theme};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -79,7 +77,7 @@ fn resolve_named_theme(name: &str, themes_dir: &Path) -> (Theme, Vec<String>) {
             Theme::default(),
             vec![format!(
                 "Warning: Unknown theme '{name}'. Bundled themes: {}, system. Local themes are loaded from {}",
-                built_in_theme_names_display(),
+                built_in_theme_names().join(", "),
                 themes_dir.display()
             )],
         ),
@@ -106,10 +104,44 @@ pub fn themes_dir(ca_dir: &Path) -> PathBuf {
     ca_dir.join("themes")
 }
 
+/// Detect whether the terminal/OS is in dark mode, for `theme = "system"`.
+///
+/// Checked in order: `COLORFGBG` (set by many terminals per-session), then
+/// macOS's OS-level appearance setting. Defaults to dark when neither signal
+/// is available.
+pub fn is_dark_mode() -> bool {
+    if let Ok(val) = std::env::var("COLORFGBG") {
+        if let Some(bg) = val.rsplit(';').next() {
+            if let Ok(code) = bg.trim().parse::<u8>() {
+                return !matches!(code, 7 | 15);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+        {
+            return output.status.success();
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn is_dark_mode_respects_colorfgbg() {
+        let _guard = crate::test_support::ColorfgbgGuard::new();
+        std::env::set_var("COLORFGBG", "15;0");
+        assert!(is_dark_mode());
+        std::env::set_var("COLORFGBG", "0;15");
+        assert!(!is_dark_mode());
+    }
 
     #[test]
     fn missing_config_file_is_not_an_error() {
@@ -193,7 +225,7 @@ mod tests {
 
     #[test]
     fn system_theme_uses_theme_dark_or_theme_light() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = Path::new("/nonexistent");
         let config = AppConfig {
             theme: Some("system".to_string()),
@@ -226,7 +258,7 @@ mod tests {
     /// pick different colors on top of that.
     #[test]
     fn system_without_dark_light_config_is_appearance_independent() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = Path::new("/nonexistent");
         let config = AppConfig {
             theme: Some("system".to_string()),
@@ -249,7 +281,7 @@ mod tests {
     /// actually change; everything else still inherits `Theme::default()`.
     #[test]
     fn theme_dark_only_overrides_specified_colors() {
-        let _guard = crate::theme::test_support::ColorfgbgGuard::new();
+        let _guard = crate::test_support::ColorfgbgGuard::new();
         let dir = std::env::temp_dir().join(format!(
             "proxelar-test-partial-dark-{}-{}",
             std::process::id(),

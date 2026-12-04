@@ -316,7 +316,7 @@ impl HttpService for ReverseH3Service {
                     tracing::error!("Reverse HTTP/3 upstream error: {error}");
                     Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway"),
                     ))
                 }
@@ -368,7 +368,7 @@ impl HttpService for ReverseHttp1Service {
                     tracing::error!("Failed to rewrite native H1 URI: {error}");
                     return Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway: URI rewrite failed"),
                     ));
                 }
@@ -415,7 +415,7 @@ impl HttpService for ReverseHttp1Service {
                     tracing::error!("Native reverse HTTP/1 error: {error}");
                     Ok(handler.synthetic_protocol_response(
                         http::StatusCode::BAD_GATEWAY,
-                        http::HeaderMap::new(),
+                        crate::handler::proxy_error_headers(&error),
                         Bytes::from_static(b"Bad Gateway"),
                     ))
                 }

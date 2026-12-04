@@ -103,7 +103,8 @@ pub fn draw(f: &mut Frame, state: &mut AppState, wireguard_setup: Option<&WireGu
                 let uri = request.uri();
                 let host = uri.host().unwrap_or("-");
                 let path = path_and_query(uri);
-                let body_len = response.body().len();
+                // Disk captures and bounded previews can omit bytes that were forwarded.
+                let body_len = response.body_metadata().total_seen;
                 let size = format_size(body_len);
                 let time_str = format_time(request.time());
                 let proto = proto_from_uri(uri, false);
@@ -1502,6 +1503,26 @@ mod tests {
             "only",
             "trailing newline produced a blank row"
         );
+    }
+
+    #[test]
+    fn draw_uses_observed_size_when_the_response_body_is_on_disk() {
+        let mut state = AppState::new();
+        state.entries.push_back(FlowEntry::Complete {
+            request: request(Method::GET, "https://api.test/download", Bytes::new(), 0),
+            response: Box::new(ProxiedResponse::new_with_body_metadata(
+                StatusCode::OK,
+                Version::HTTP_11,
+                HeaderBlock::new(),
+                Bytes::new(),
+                proxyapi_models::BodyMetadata {
+                    total_seen: 2 * 1024 * 1024,
+                    truncated: true,
+                },
+                1,
+            )),
+        });
+        assert!(render(&mut state).contains("2.0MB"));
     }
 
     #[test]
