@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
 ### New features
 
 - **Proxy errors marked in a header:** error responses that Proxelar generates itself, such as a `502` when the upstream connection fails, carry `x-proxelar-proxy-error` with the underlying error, or the status text when there is none. Clients can tell them from the same status sent by the origin. Responses from the origin, route rules, Lua scripts and blocked interceptions are left unchanged. ([#261](https://github.com/emanuele-em/proxelar/pull/261) by @pirate)
