@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::event::{next_id, ProxyEvent};
 use crate::handler::now_millis;
@@ -146,11 +147,16 @@ async fn handle_packet<H: DnsHandler>(
 /// not answer, is dropped, as over UDP. A read error, or EOF mid-frame, ends
 /// the connection: the framing cannot resynchronize. After a clean EOF, the
 /// queries already read are still answered.
+///
+/// With an `idle_timeout`, the connection is closed when the client takes
+/// longer than that to accept an answer, or to send a complete query while
+/// none is in flight: a slow upstream never costs the client its connection.
 pub(crate) async fn serve_connection<S, H>(
     io: S,
     config: DnsConfig,
     handler: H,
     event_tx: mpsc::Sender<ProxyEvent>,
+    idle_timeout: Option<Duration>,
 ) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite,
@@ -164,6 +170,7 @@ where
     let mut paused = None;
     let mut eof = false;
     let mut resolves = JoinSet::new();
+    let mut deadline = idle_timeout.map(|timeout| Instant::now() + timeout);
     loop {
         let read = !eof && paused.is_none();
         tokio::select! {
@@ -176,6 +183,7 @@ where
                         event_tx.clone(),
                         DnsTransport::Tcp,
                     ));
+                    deadline = None;
                     if resolves.len() < MAX_IN_FLIGHT {
                         reading = Box::pin(next_frame(reader));
                     } else {
@@ -186,13 +194,33 @@ where
             },
             Some(resolved) = resolves.join_next() => {
                 match resolved {
-                    Ok(Ok(response)) => write_frame(&mut writer, &response).await?,
+                    Ok(Ok(response)) => {
+                        let write = write_frame(&mut writer, &response);
+                        match idle_timeout {
+                            Some(timeout) => tokio::time::timeout(timeout, write)
+                                .await
+                                .map_err(|_| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::TimedOut,
+                                        "DNS client did not accept an answer",
+                                    )
+                                })??,
+                            None => write.await?,
+                        }
+                    }
                     Ok(Err(error)) => tracing::debug!("DNS stream query failed: {error}"),
                     Err(error) => tracing::debug!("DNS stream query task failed: {error}"),
                 }
                 if let Some(reader) = paused.take() {
                     reading = Box::pin(next_frame(reader));
                 }
+                if resolves.is_empty() {
+                    deadline = idle_timeout.map(|timeout| Instant::now() + timeout);
+                }
+            }
+            () = sleep_until(deadline) => {
+                tracing::debug!("Closing idle DNS connection");
+                return Ok(());
             }
         }
         if eof && resolves.is_empty() {
@@ -204,6 +232,14 @@ where
 async fn next_frame<R: AsyncRead + Unpin>(mut reader: R) -> (R, std::io::Result<Option<Vec<u8>>>) {
     let frame = read_frame(&mut reader).await;
     (reader, frame)
+}
+
+/// Sleeps until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(crate) async fn resolve_packet<H: DnsHandler>(
@@ -906,10 +942,21 @@ mod tests {
     }
 
     /// Serves the server end of an in-memory connection with `handler`.
-    fn connect<H: DnsHandler>(config: DnsConfig, handler: H, buffer: usize) -> Connection {
+    fn connect<H: DnsHandler>(
+        config: DnsConfig,
+        handler: H,
+        idle_timeout: Option<Duration>,
+        buffer: usize,
+    ) -> Connection {
         let (client, server) = tokio::io::duplex(buffer);
         let (event_tx, events) = mpsc::channel(256);
-        let task = tokio::spawn(serve_connection(server, config, handler, event_tx));
+        let task = tokio::spawn(serve_connection(
+            server,
+            config,
+            handler,
+            event_tx,
+            idle_timeout,
+        ));
         Connection {
             client,
             task,
@@ -958,7 +1005,7 @@ mod tests {
             mut client,
             task,
             mut events,
-        } = connect(config, ForwardAll, 1024);
+        } = connect(config, ForwardAll, None, 1024);
 
         write_frame(&mut client, &query("api.example.test", 1))
             .await
@@ -986,7 +1033,7 @@ mod tests {
         let handler = Gated::new();
         let release = Arc::clone(&handler.0);
         let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
-        let mut connection = connect(config, handler, 1024);
+        let mut connection = connect(config, handler, None, 1024);
 
         write_frame(&mut connection.client, &query_id(1, "a.slow.test"))
             .await
@@ -1013,7 +1060,7 @@ mod tests {
             "api.example.test".parse().unwrap(),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
         );
-        let mut connection = connect(config, ForwardAll, 1024);
+        let mut connection = connect(config, ForwardAll, None, 1024);
 
         // Four bytes cannot hold a DNS header plus a question.
         write_frame(&mut connection.client, &[0_u8; 4])
@@ -1032,7 +1079,7 @@ mod tests {
     #[tokio::test]
     async fn connection_closes_on_truncated_frames() {
         let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
-        let mut connection = connect(config, ForwardAll, 1024);
+        let mut connection = connect(config, ForwardAll, None, 1024);
 
         // EOF right after a prefix promising 40 bytes.
         connection.client.write_all(&[0, 40]).await.unwrap();
@@ -1046,7 +1093,7 @@ mod tests {
         let handler = Gated::new();
         let release = Arc::clone(&handler.0);
         let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
-        let mut connection = connect(config, handler, 1024);
+        let mut connection = connect(config, handler, None, 1024);
 
         write_frame(&mut connection.client, &query_id(1, "a.slow.test"))
             .await
@@ -1065,7 +1112,7 @@ mod tests {
         let handler = Gated::new();
         let release = Arc::clone(&handler.0);
         let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
-        let mut connection = connect(config, handler, 64 * 1024);
+        let mut connection = connect(config, handler, None, 64 * 1024);
 
         for id in 0..=MAX_IN_FLIGHT {
             let id = u16::try_from(id).unwrap();
@@ -1080,5 +1127,61 @@ mod tests {
         answer_id(&mut connection.client).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(count_queries(&mut connection.events), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_closes_without_a_complete_query_in_time() {
+        // Idle, then stalled one byte into a query.
+        for sent in [&[][..], &[0][..]] {
+            let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
+            let idle = Some(Duration::from_secs(30));
+            let mut connection = connect(config, ForwardAll, idle, 1024);
+            connection.client.write_all(sent).await.unwrap();
+
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            assert!(!connection.task.is_finished());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(connection.task.is_finished());
+            closed(connection.task).await.unwrap();
+            assert_eq!(read_frame(&mut connection.client).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_idle_clock_waits_for_answers_in_flight() {
+        let handler = Gated::new();
+        let release = Arc::clone(&handler.0);
+        let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
+        let idle = Some(Duration::from_secs(30));
+        let mut connection = connect(config, handler, idle, 1024);
+
+        write_frame(&mut connection.client, &query_id(1, "a.slow.test"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        release.add_permits(1);
+        assert_eq!(answer_id(&mut connection.client).await, 1);
+
+        // The clock restarts once nothing is in flight.
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!connection.task.is_finished());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(connection.task.is_finished());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_closes_when_answers_are_not_read() {
+        let config = DnsConfig::new("127.0.0.1:9".parse().unwrap());
+        let idle = Some(Duration::from_secs(30));
+        // The NXDOMAIN answer does not fit the client's 16-byte buffer.
+        let mut connection = connect(config, Gated::new(), idle, 16);
+
+        write_frame(&mut connection.client, &query_id(1, "fast.test"))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(!connection.task.is_finished());
+        let error = closed(connection.task).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 }

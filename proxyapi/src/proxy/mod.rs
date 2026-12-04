@@ -730,7 +730,7 @@ impl Proxy {
             ));
         };
         tokio::select! {
-            served = dns::serve_connection(io, config, handler, self.config.event_tx) => {
+            served = dns::serve_connection(io, config, handler, self.config.event_tx, None) => {
                 served.map_err(Error::Io)
             }
             () = shutdown => Ok(()),
