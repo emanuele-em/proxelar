@@ -707,7 +707,10 @@ impl Proxy {
     /// stream, such as a [`TcpStream`], a [`UnixStream`], or a child process's
     /// stdout and stdin combined with [`tokio::io::join`]. Queries are resolved
     /// concurrently and forwarded over TCP. Answers are written as they
-    /// complete, possibly out of order: match them to queries by ID.
+    /// complete, possibly out of order: match them to queries by ID. At most 64
+    /// queries are resolved at once, and no query is read while an answer
+    /// cannot be written, so the peer must keep reading answers while it sends
+    /// queries.
     ///
     /// Unlike connections accepted by [`Proxy::start_with_dns_handler`], this
     /// connection is never closed for being idle: the caller decides how long

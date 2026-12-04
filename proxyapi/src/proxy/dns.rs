@@ -108,8 +108,18 @@ pub async fn serve<H: DnsHandler>(
             "DNS mode requires an explicit port so the UDP and TCP listeners can share it",
         ));
     }
-    let socket = Arc::new(UdpSocket::bind(address).await?);
-    let listener = super::bind_tcp(address)?;
+    let socket = Arc::new(UdpSocket::bind(address).await.map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("DNS UDP socket on {address}: {error}"),
+        )
+    })?);
+    let listener = super::bind_tcp(address).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("DNS TCP listener on {address}: {error}"),
+        )
+    })?;
     tracing::info!(
         "DNS proxy listening on {address} over UDP and TCP, upstream {}",
         config.upstream
