@@ -16,6 +16,7 @@
 
 ### Bug fixes
 
+- Fixed slow HTTP/1 downloads holding up other requests to the same server: when five responses from one server were still downloading, or their clients had stopped reading them, every other request to that server waited for one to finish. Proxelar now opens another connection instead. It still keeps at most five connections per server for reuse; a busy connection beyond those closes once its response ends.
 - Fixed the TUI traffic table showing the size of the stored preview instead of the whole response when bodies are captured to disk or exceed the capture limit. Replayed requests with a capture limit now count the whole response too.
 
 ### Updating from 0.8
