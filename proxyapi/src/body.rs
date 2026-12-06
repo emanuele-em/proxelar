@@ -297,13 +297,18 @@ impl<F: FnOnce() + Send + Unpin + 'static> Drop for CaptureBody<F> {
         if self.on_complete.is_none() {
             return;
         }
-        let finish_capture = {
+        let (finish_capture, client_incomplete) = {
             let state = self
                 .capture
                 .inner
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            !self.draining
+            // A pending frame was read from the origin but not delivered. Its
+            // length cannot prove client completion, even if it was the last.
+            let client_incomplete = self.pending.is_some()
+                || self.inner.may_have_trailers()
+                || self.inner.exact_length() != Some(state.total_seen as u64);
+            let finish_capture = !self.draining
                 && state.disk
                 && !state.truncated
                 && state.file.is_some()
@@ -316,13 +321,24 @@ impl<F: FnOnce() + Send + Unpin + 'static> Drop for CaptureBody<F> {
                             && (state.total_seen < length as usize
                                 || self.pending.is_some()
                                 || !state.flushed)
-                    })
+                    });
+            (finish_capture, client_incomplete)
         };
         if finish_capture {
             if let (Ok(runtime), Ok(permit)) = (
                 tokio::runtime::Handle::try_current(),
                 BACKGROUND_CAPTURES.try_acquire(),
             ) {
+                // The completed file describes the origin response, not what
+                // the client received. Record the disconnect before draining
+                // so the completion event still reports it.
+                if client_incomplete {
+                    self.capture
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .cancelled = true;
+                }
                 // Transfer the existing stream, partial frame and writer rather
                 // than fetching again or buffering the remainder. Only known-size
                 // bodies within the capture limit qualify; open-ended streams keep
@@ -357,15 +373,12 @@ impl<F: FnOnce() + Send + Unpin + 'static> Drop for CaptureBody<F> {
                 .inner
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            // A pending frame was read from the origin but not delivered. Its
-            // length cannot prove client completion, even if it was the last.
-            if self.pending.is_some()
-                || self.inner.may_have_trailers()
-                || self.inner.exact_length() != Some(state.total_seen as u64)
-            {
+            if client_incomplete {
                 state.truncated = true;
-                // An upstream body error is distinct from a consumer dropping the stream.
-                state.cancelled = !matches!(&self.pending, Some(Err(_)));
+                // An upstream body error is distinct from a consumer dropping
+                // the stream, unless the consumer already left before a
+                // background completion attempt.
+                state.cancelled |= !matches!(&self.pending, Some(Err(_)));
             }
             if !state.flushed {
                 // Cancelled captures cannot be published. Discard buffered
@@ -542,15 +555,15 @@ mod tests {
                 .unwrap();
             let snapshot = state.snapshot();
             assert!(snapshot.bytes.is_empty());
+            // The client left early in both cases, even when the file is complete.
+            assert!(snapshot.cancelled);
             if limit == expected.len() {
-                assert!(!snapshot.cancelled);
                 let mut bytes = Vec::new();
                 (&*snapshot.file.unwrap()).read_to_end(&mut bytes).unwrap();
                 assert_eq!(bytes, expected);
                 assert_eq!(snapshot.total_seen, expected.len());
             } else {
                 assert!(snapshot.file.is_none());
-                assert!(snapshot.cancelled);
                 assert!(snapshot.total_seen < expected.len());
             }
         }
