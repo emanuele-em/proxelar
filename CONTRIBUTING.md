@@ -167,9 +167,10 @@ checks that every crate is at the tag's version, that `CHANGELOG.md` has a
 section for it, and that the tagged commit is on `main` with a passing
 "Required checks" CI job; it waits up to an hour for CI that is still running.
 It then builds the binaries, publishes the crates to crates.io, creates the
-GitHub Release with the changelog section as its notes, and finally opens the
-Homebrew pull request and publishes the container image. A tag with a `-`, such
-as `v0.8.0-rc.1`, is a prerelease: it skips Homebrew and the `latest` image tag.
+GitHub Release with the changelog section as its notes, and finally publishes
+the container image. A tag with a `-`, such as `v0.8.0-rc.1`, is a prerelease:
+it skips the `latest` image tag. Homebrew's autobump opens the formula pull
+request in homebrew-core by itself after each stable release.
 
 While the repository has a `CARGO_REGISTRY_TOKEN` secret, the workflow
 publishes with it. Without that secret it uses crates.io
