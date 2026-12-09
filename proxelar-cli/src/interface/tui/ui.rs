@@ -481,7 +481,13 @@ fn draw_detail(f: &mut Frame, state: &AppState, area: Rect, filtered: &[(usize, 
                 };
 
                 let content = match state.detail_tab {
-                    DetailTab::Request => build_request_lines(request, theme),
+                    DetailTab::Request => {
+                        let mut lines = build_request_lines(request, theme);
+                        if let Some(source) = replay_source_line(state, request, theme) {
+                            lines.insert(0, source);
+                        }
+                        lines
+                    }
                     DetailTab::Response => build_response_lines(response, theme),
                 };
 
@@ -725,6 +731,28 @@ fn draw_intercept_pane(
             .add_modifier(Modifier::BOLD),
     );
     f.render_widget(action_bar, chunks[1]);
+}
+
+/// Names the flow a replayed request came from, so the two can be compared.
+fn replay_source_line(
+    state: &AppState,
+    request: &proxyapi_models::ProxiedRequest,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let source_id = request.replay_of()?;
+    let source = match state.completed_request(source_id) {
+        Some(source) => format!(
+            "{} {} {}",
+            format_time(source.time()),
+            source.method(),
+            path_and_query(source.uri())
+        ),
+        None => "no longer in the list".to_owned(),
+    };
+    Some(Line::from(Span::styled(
+        format!("\u{21bb} Replay of flow #{source_id} ({source})"),
+        Style::default().fg(theme.detail_field_label.0),
+    )))
 }
 
 fn build_request_lines(
@@ -1509,6 +1537,7 @@ mod tests {
     fn draw_uses_observed_size_when_the_response_body_is_on_disk() {
         let mut state = AppState::new();
         state.entries.push_back(FlowEntry::Complete {
+            id: 1,
             request: request(Method::GET, "https://api.test/download", Bytes::new(), 0),
             response: Box::new(ProxiedResponse::new_with_body_metadata(
                 StatusCode::OK,
@@ -1529,6 +1558,7 @@ mod tests {
     fn draw_renders_complete_response_detail_and_websocket_frames() {
         let mut state = AppState::new();
         state.entries.push_back(FlowEntry::Complete {
+            id: 1,
             request: request(
                 Method::GET,
                 "https://api.test/items?q=1",
@@ -1590,6 +1620,37 @@ mod tests {
         assert!(rendered.contains("socket.test"));
         assert!(rendered.contains("client"));
         assert!(rendered.contains("Connection closed"));
+    }
+
+    #[test]
+    fn draw_names_the_source_of_a_replayed_request() {
+        let mut state = AppState::new();
+        let ok = || response(StatusCode::OK, None, Bytes::new(), 1_050);
+        state.entries.push_back(FlowEntry::Complete {
+            id: 1,
+            request: request(Method::GET, "https://api.test/items?q=1", Bytes::new(), 0),
+            response: ok(),
+        });
+        let replay = request(Method::GET, "https://api.test/items?q=1", Bytes::new(), 0);
+        state.entries.push_back(FlowEntry::Complete {
+            id: 2,
+            request: Box::new(replay.with_replay_of(Some(1))),
+            response: ok(),
+        });
+        state.detail_open = true;
+
+        // Only the replay names a source.
+        state.table_state.select(Some(0));
+        assert!(!render(&mut state).contains("Replay of flow"));
+        state.table_state.select(Some(1));
+        let rendered = render(&mut state);
+        assert!(rendered.contains("Replay of flow #1 ("), "{rendered}");
+        assert!(rendered.contains("GET /items?q=1)"), "{rendered}");
+
+        // The link outlives its source.
+        state.entries.pop_front();
+        state.table_state.select(Some(0));
+        assert!(render(&mut state).contains("Replay of flow #1 (no longer in the list)"));
     }
 
     #[test]

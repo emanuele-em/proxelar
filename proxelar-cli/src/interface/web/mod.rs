@@ -61,6 +61,9 @@ enum ClientMessage {
     },
     /// Replay a previously captured request.
     Replay {
+        /// ID of the flow the request was taken from.
+        #[serde(default)]
+        source: Option<u64>,
         method: String,
         uri: String,
         headers: ClientHeaders,
@@ -590,7 +593,7 @@ async fn api_replay(
         .flows
         .iter()
         .find(|flow| flow.id == id)
-        .map(|flow| flow.request.clone());
+        .map(|flow| flow.request.clone().with_replay_of(Some(id)));
     let Some(request) = request else {
         return (axum::http::StatusCode::NOT_FOUND, "Flow not found").into_response();
     };
@@ -872,6 +875,7 @@ async fn handle_client_message(text: &str, state: &WebState) {
             );
         }
         ClientMessage::Replay {
+            source,
             method,
             uri,
             headers,
@@ -895,7 +899,8 @@ async fn handle_client_message(text: &str, state: &WebState) {
                 return;
             };
             let req =
-                ProxiedRequest::new(method, uri, http::Version::HTTP_11, header_block, body, now);
+                ProxiedRequest::new(method, uri, http::Version::HTTP_11, header_block, body, now)
+                    .with_replay_of(source);
             if state.replay_tx.try_send(req).is_err() {
                 tracing::warn!("Replay channel full");
             }
@@ -1249,6 +1254,15 @@ mod tests {
             Some(b"text/plain".as_slice())
         );
         assert_eq!(req.body().as_ref(), b"again");
+        assert_eq!(req.replay_of(), None);
+
+        // The browser names the flow the request was taken from.
+        handle_client_message(
+            r#"{"type":"Replay","source":12,"method":"GET","uri":"http://api.test/replay","headers":{},"body":""}"#,
+            &state,
+        )
+        .await;
+        assert_eq!(replay_rx.recv().await.unwrap().replay_of(), Some(12));
     }
 
     #[tokio::test]

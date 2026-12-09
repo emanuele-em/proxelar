@@ -23,6 +23,7 @@ pub enum DetailTab {
 /// and a response received.
 pub enum FlowEntry {
     Complete {
+        id: u64,
         request: Box<ProxiedRequest>,
         response: Box<ProxiedResponse>,
     },
@@ -339,10 +340,17 @@ impl AppState {
                     .iter_mut()
                     .find(|e| matches!(e, FlowEntry::Pending { id: eid, .. } if *eid == id))
                 {
-                    *entry = FlowEntry::Complete { request, response };
+                    *entry = FlowEntry::Complete {
+                        id,
+                        request,
+                        response,
+                    };
                 } else {
-                    self.entries
-                        .push_back(FlowEntry::Complete { request, response });
+                    self.entries.push_back(FlowEntry::Complete {
+                        id,
+                        request,
+                        response,
+                    });
                 }
             }
             ProxyEvent::Error { message } => {
@@ -489,20 +497,28 @@ impl AppState {
         }
     }
 
-    pub fn selected_request(&self) -> Option<&ProxiedRequest> {
+    /// The selected request, marked as a replay of the flow it belongs to.
+    pub fn selected_replay_request(&self) -> Option<ProxiedRequest> {
         let filter = self.filter.as_deref();
-        let filtered: Vec<&FlowEntry> = self
+        let entry = self
             .entries
             .iter()
             .filter(|e| matches_filter(e, filter))
-            .collect();
-        let idx = self.table_state.selected()?;
-        match filtered.get(idx) {
-            Some(FlowEntry::Complete { request, .. } | FlowEntry::Pending { request, .. }) => {
-                Some(request.as_ref())
+            .nth(self.table_state.selected()?)?;
+        match entry {
+            FlowEntry::Complete { id, request, .. } | FlowEntry::Pending { id, request } => {
+                Some(request.as_ref().clone().with_replay_of(Some(*id)))
             }
             _ => None,
         }
+    }
+
+    /// The completed flow with this ID, if it is still in the list.
+    pub fn completed_request(&self, flow_id: u64) -> Option<&ProxiedRequest> {
+        self.entries.iter().find_map(|entry| match entry {
+            FlowEntry::Complete { id, request, .. } if *id == flow_id => Some(request.as_ref()),
+            _ => None,
+        })
     }
 
     pub fn selected_pending_request(&self) -> Option<(u64, &ProxiedRequest)> {
@@ -720,7 +736,10 @@ mod tests {
 
         assert_eq!(state.pending_count(), 0);
         assert_eq!(state.entries.len(), 1);
-        assert_eq!(state.selected_request().unwrap().uri().path(), "/done");
+        assert_eq!(
+            state.selected_replay_request().unwrap().uri().path(),
+            "/done"
+        );
         assert!(matches!(
             state.entries.front().unwrap(),
             FlowEntry::Complete { .. }
@@ -730,6 +749,7 @@ mod tests {
     #[test]
     fn app_state_filters_complete_and_websocket_entries_by_column() {
         let complete = FlowEntry::Complete {
+            id: 1,
             request: request(Method::GET, "https://api.example.test/items?q=one", 1000),
             response: response(
                 StatusCode::CREATED,
