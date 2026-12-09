@@ -1834,6 +1834,177 @@ async fn forward_proxy_h2_extended_connect_websocket_emits_matching_events() {
     assert!(handle.await.unwrap().is_ok());
 }
 
+fn bound_listener_config(
+    mode: ProxyMode,
+    ca_dir: &tempfile::TempDir,
+) -> (ProxyConfig, mpsc::Receiver<ProxyEvent>) {
+    let (event_tx, event_rx) = mpsc::channel::<ProxyEvent>(100);
+    let config = ProxyConfig {
+        // Ignored: the proxy serves the listener it is given.
+        addr: "192.0.2.1:9".parse().unwrap(),
+        mode,
+        event_tx,
+        ca_dir: ca_dir.path().to_path_buf(),
+        upstream_tls: UpstreamTlsConfig::Default,
+        intercept: None,
+        body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
+        #[cfg(feature = "scripting")]
+        script_path: None,
+        replay_rx: None,
+    };
+    (config, event_rx)
+}
+
+#[tokio::test]
+async fn serve_captures_traffic_on_a_pre_bound_tcp_listener() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    // The caller owns the address, so a second bind fails before any proxy runs.
+    assert_eq!(
+        std::net::TcpListener::bind(proxy_addr).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    // Connected before the proxy runs: the connection waits in the backlog.
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+
+    let ca_dir = tempfile::tempdir().unwrap();
+    let (config, mut event_rx) = bound_listener_config(ProxyMode::Forward, &ca_dir);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        Proxy::new(config)
+            .serve(listener, async {
+                shutdown_rx.await.ok();
+            })
+            .await
+    });
+
+    stream
+        .write_all(
+            format!(
+                "GET http://{upstream_addr}/pre-bound HTTP/1.1\r\n\
+                 Host: {upstream_addr}\r\n\
+                 Connection: close\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let raw_response = read_to_string_until_eof(&mut stream).await;
+    assert!(
+        raw_response.starts_with("HTTP/1.1 200 OK"),
+        "unexpected response:\n{raw_response}"
+    );
+    let ProxyEvent::RequestComplete { request, .. } = recv_request_complete(&mut event_rx).await
+    else {
+        panic!("expected RequestComplete event");
+    };
+    assert_eq!(request.uri().path(), "/pre-bound");
+
+    // The certificate page is recognized by the listener's own address, not
+    // by the ignored `ProxyConfig::addr`.
+    let cert_page = send_raw_request(
+        proxy_addr,
+        format!("GET / HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        cert_page.starts_with("HTTP/1.1 200 OK"),
+        "unexpected response:\n{cert_page}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = upstream_shutdown.send(());
+    assert!(handle.await.unwrap().is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn serve_captures_traffic_on_a_unix_listener() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
+
+    let socket_dir = tempfile::tempdir().unwrap();
+    let socket_path = socket_dir.path().join("proxy.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let ca_dir = tempfile::tempdir().unwrap();
+    let (config, mut event_rx) = bound_listener_config(ProxyMode::Forward, &ca_dir);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(async move {
+        Proxy::new(config)
+            .serve(listener, async {
+                shutdown_rx.await.ok();
+            })
+            .await
+    });
+
+    let mut stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET http://{upstream_addr}/unix HTTP/1.1\r\n\
+                 Host: {upstream_addr}\r\n\
+                 Connection: close\r\n\
+                 \r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw_response = String::new();
+    tokio::time::timeout(EVENT_TIMEOUT, stream.read_to_string(&mut raw_response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        raw_response.starts_with("HTTP/1.1 200 OK"),
+        "unexpected response:\n{raw_response}"
+    );
+    let ProxyEvent::RequestComplete { request, .. } = recv_request_complete(&mut event_rx).await
+    else {
+        panic!("expected RequestComplete event");
+    };
+    assert_eq!(request.uri().path(), "/unix");
+
+    let _ = shutdown_tx.send(());
+    let _ = upstream_shutdown.send(());
+    assert!(handle.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn serve_rejects_modes_that_cannot_use_the_listener() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca_dir = tempfile::tempdir().unwrap();
+    let udp = ProxyMode::Udp {
+        target: "127.0.0.1:9".parse().unwrap(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let error = Proxy::new(bound_listener_config(udp, &ca_dir).0)
+        .serve(listener, async {})
+        .await
+        .expect_err("UDP mode has no TCP clients");
+    assert!(error.to_string().contains("Proxy::start"), "{error}");
+
+    #[cfg(unix)]
+    for mode in [
+        ProxyMode::Socks5,
+        ProxyMode::Reverse {
+            target: "http://127.0.0.1:9".parse().unwrap(),
+        },
+    ] {
+        let socket_dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(socket_dir.path().join("p.sock")).unwrap();
+        let error = Proxy::new(bound_listener_config(mode, &ca_dir).0)
+            .serve(listener, async {})
+            .await
+            .expect_err("only forward mode serves Unix listeners");
+        assert!(error.to_string().contains("TCP listeners"), "{error}");
+    }
+}
+
 async fn start_forward_proxy() -> (
     SocketAddr,
     tokio::sync::oneshot::Sender<()>,
