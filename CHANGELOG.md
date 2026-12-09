@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+### New features
+
+- **Serve the built-in proxy on your own listener:** `Proxy::serve` runs the same capturing proxy as `Proxy::start` on a listener you bound yourself, so a bind failure such as a port already in use is yours to handle before the proxy runs, and you can bind an ephemeral port and read it back. Forward mode serves a TCP listener or a Unix socket; reverse and SOCKS5 modes serve a TCP listener. `Proxy::start` is unchanged.
+
 ## [0.9.0] - 2026-12-04
 
 ### New features
