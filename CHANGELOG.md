@@ -10,6 +10,7 @@
 ### New features
 
 - **Serve the built-in proxy on your own listener:** `Proxy::serve` runs the same capturing proxy as `Proxy::start` on a listener you bound yourself, so a bind failure such as a port already in use is yours to handle before the proxy runs, and you can bind an ephemeral port and read it back. Forward mode serves a TCP listener or a Unix socket; reverse and SOCKS5 modes serve a TCP listener. `Proxy::start` is unchanged.
+- **Finish disk captures after a client disconnects:** with `Proxy::with_capture_completion` (or `CapturingHandler::with_capture_completion`), when a client stops reading a response before its end, the proxy keeps reading it from the origin, so `ProxyEvent::RequestComplete::body_file` still holds the complete body. This applies to disk capture of responses with a known length that fits `ProxyConfig::body_capture_limit`. `CaptureCompletion::new` sets how many captures finish at once and how long each may take; beyond either, the capture is discarded as before. `cancelled` stays `true` for these exchanges, because the client did not receive the whole response. Off by default.
 
 ## [0.9.0] - 2026-12-04
 

@@ -40,6 +40,7 @@ pub use addon::{
     discover_addons, find_addon, install_addon, AddonError, AddonHook, AddonManifest, AddonPackage,
     ADDON_MANIFEST_FILE, ADDON_SCHEMA_VERSION,
 };
+pub use body::CaptureCompletion;
 pub use error::Error;
 pub use event::ProxyEvent;
 pub use filter::{FilterParseError, FlowFilter};

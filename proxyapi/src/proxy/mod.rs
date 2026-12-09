@@ -226,6 +226,7 @@ enum ClientStream {
 pub struct Proxy {
     config: ProxyConfig,
     body_capture_directory: Option<PathBuf>,
+    capture_completion: Option<crate::body::CaptureCompletion>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     upstream_proxy: Option<UpstreamProxyConfig>,
 }
@@ -236,6 +237,7 @@ impl Proxy {
         Self {
             config,
             body_capture_directory: None,
+            capture_completion: None,
             route_rules: None,
             upstream_proxy: None,
         }
@@ -249,6 +251,22 @@ impl Proxy {
     #[must_use]
     pub fn with_body_capture_directory(mut self, directory: Option<PathBuf>) -> Self {
         self.body_capture_directory = directory;
+        self
+    }
+
+    /// Finish disk captures whose client disconnected before the end of the
+    /// response.
+    ///
+    /// Off (`None`) by default: a client that stops reading ends the origin
+    /// transfer and its partial capture is discarded. See
+    /// [`CaptureCompletion`](crate::body::CaptureCompletion). Has no effect
+    /// without [`Proxy::with_body_capture_directory`].
+    #[must_use]
+    pub fn with_capture_completion(
+        mut self,
+        completion: Option<crate::body::CaptureCompletion>,
+    ) -> Self {
+        self.capture_completion = completion;
         self
     }
 
@@ -385,7 +403,8 @@ impl Proxy {
         if let ProxyMode::WireGuard { config } = &self.config.mode {
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                 .with_body_capture_limit(self.config.body_capture_limit)
-                .with_body_capture_directory(self.body_capture_directory.clone());
+                .with_body_capture_directory(self.body_capture_directory.clone())
+                .with_capture_completion(self.capture_completion.clone());
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -456,7 +475,8 @@ impl Proxy {
             };
             let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                 .with_body_capture_limit(self.config.body_capture_limit)
-                .with_body_capture_directory(self.body_capture_directory.clone());
+                .with_body_capture_directory(self.body_capture_directory.clone())
+                .with_capture_completion(self.capture_completion.clone());
             if let Some(ref intercept) = self.config.intercept {
                 handler = handler.with_intercept(Arc::clone(intercept));
             }
@@ -502,7 +522,8 @@ impl Proxy {
                     let context = HttpContext::new(client);
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                         .with_body_capture_limit(self.config.body_capture_limit)
-                        .with_body_capture_directory(self.body_capture_directory.clone());
+                        .with_body_capture_directory(self.body_capture_directory.clone())
+                        .with_capture_completion(self.capture_completion.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
@@ -590,7 +611,8 @@ impl Proxy {
                 Some(req) = recv_replay(&mut replay_rx) => {
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                         .with_body_capture_limit(self.config.body_capture_limit)
-                        .with_body_capture_directory(self.body_capture_directory.clone());
+                        .with_body_capture_directory(self.body_capture_directory.clone())
+                        .with_capture_completion(self.capture_completion.clone());
                     if let Some(ref ic) = self.config.intercept {
                         handler = handler.with_intercept(Arc::clone(ic));
                     }
