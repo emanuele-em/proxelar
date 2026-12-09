@@ -519,9 +519,11 @@ impl Proxy {
                     let native_pool = Arc::clone(&native_pool);
                     let native_route = native_route.clone();
 
+                    #[cfg(not(unix))]
+                    let ClientStream::Tcp(stream) = stream;
+                    #[cfg(unix)]
                     let stream = match stream {
                         ClientStream::Tcp(stream) => stream,
-                        #[cfg(unix)]
                         ClientStream::Unix(stream) => {
                             // `serve` only accepts a Unix listener in forward mode.
                             tokio::spawn(forward::handle_connection(
