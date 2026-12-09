@@ -114,8 +114,8 @@ fn trim_header_ows(mut value: &[u8]) -> &[u8] {
 pub struct ProxyConfig {
     /// Address to listen on.
     ///
-    /// Ignored by [`Proxy::serve_with_handler`], which serves a listener
-    /// bound by the caller.
+    /// Ignored by [`Proxy::serve`] and [`Proxy::serve_with_handler`], which
+    /// serve a listener bound by the caller.
     pub addr: SocketAddr,
     /// Listener and capture mode.
     pub mode: ProxyMode,
@@ -158,7 +158,8 @@ pub enum ProxyMode {
     WireGuard { config: WireGuardConfig },
 }
 
-/// A listener bound by the caller, served by [`Proxy::serve_with_handler`].
+/// A listener bound by the caller, served by [`Proxy::serve`] or
+/// [`Proxy::serve_with_handler`].
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Listener {
@@ -187,6 +188,14 @@ impl From<UnixListener> for Listener {
 }
 
 impl Listener {
+    const fn is_tcp(&self) -> bool {
+        match self {
+            Self::Tcp(_) => true,
+            #[cfg(unix)]
+            Self::Unix(_) => false,
+        }
+    }
+
     async fn accept(&self) -> std::io::Result<(ClientStream, ClientInfo)> {
         match self {
             Self::Tcp(listener) => {
@@ -280,6 +289,68 @@ impl Proxy {
             .await
             .map_err(Error::Io);
         }
+        self.run(None, shutdown).await
+    }
+
+    /// Like [`Proxy::start`], but serve clients from a `listener` the caller
+    /// has already bound. [`ProxyConfig::addr`] is ignored.
+    ///
+    /// Binding first lets the caller handle bind errors, such as a port
+    /// already in use, before the proxy runs, and pick an ephemeral port and
+    /// read it back. Connections made in between wait in the listener's
+    /// backlog.
+    ///
+    /// [`ProxyMode::Forward`] serves a TCP or Unix listener.
+    /// [`ProxyMode::Reverse`] and [`ProxyMode::Socks5`] serve a TCP listener
+    /// only. A reverse proxy to an `https` target with the `http3` feature
+    /// also binds the UDP port matching the listener's address. Modes that do
+    /// not accept TCP clients (`reverse:http3`, DNS, UDP, WireGuard) are
+    /// rejected: use [`Proxy::start`].
+    pub async fn serve(
+        self,
+        listener: impl Into<Listener>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
+        let listener = listener.into();
+        let tcp_listener = listener.is_tcp();
+        match &self.config.mode {
+            ProxyMode::Forward => {}
+            ProxyMode::Reverse { target } => {
+                if !reverse_listener_plan(target.scheme_str().unwrap_or_default())?.tcp {
+                    return Err(Error::Other(
+                        "reverse:http3 does not accept TCP clients. Use Proxy::start".to_owned(),
+                    ));
+                }
+                if !tcp_listener {
+                    return Err(Error::Other(
+                        "reverse mode only serves TCP listeners".to_owned(),
+                    ));
+                }
+            }
+            ProxyMode::Socks5 => {
+                if !tcp_listener {
+                    return Err(Error::Other(
+                        "SOCKS5 mode only serves TCP listeners".to_owned(),
+                    ));
+                }
+            }
+            ProxyMode::Dns { .. } | ProxyMode::Udp { .. } | ProxyMode::WireGuard { .. } => {
+                return Err(Error::Other(
+                    "DNS, UDP and WireGuard modes bind their own sockets. Use Proxy::start"
+                        .to_owned(),
+                ));
+            }
+        }
+        self.run(Some(listener), shutdown).await
+    }
+
+    /// Serve the built-in capturing handler on `bound`, or on a TCP listener
+    /// bound to [`ProxyConfig::addr`] when the mode needs one.
+    async fn run(
+        self,
+        bound: Option<Listener>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
         // Load Lua script engine if a script path was provided.
         #[cfg(feature = "scripting")]
         let script_engine: Option<Arc<ScriptEngine>> = self
@@ -356,19 +427,27 @@ impl Proxy {
             ));
         }
 
-        let listener = if listener_plan.tcp {
-            Some(bind_tcp(self.config.addr)?)
-        } else {
-            None
+        let listener = match bound {
+            Some(listener) => Some(listener),
+            None if listener_plan.tcp => Some(Listener::Tcp(bind_tcp(self.config.addr)?)),
+            None => None,
         };
-        let listen_addr = match listener.as_ref() {
-            Some(listener) => {
+        // A Unix listener has no socket address: only forward mode serves
+        // one, and it then skips the checks that compare against it.
+        let tcp_addr = match listener.as_ref() {
+            Some(Listener::Tcp(listener)) => {
                 let address = listener.local_addr()?;
                 tracing::info!("Proxy listening on {address}");
-                address
+                Some(address)
             }
-            None => self.config.addr,
+            #[cfg(unix)]
+            Some(Listener::Unix(listener)) => {
+                tracing::info!("Proxy listening on {:?}", listener.local_addr()?);
+                None
+            }
+            None => None,
         };
+        let listen_addr = tcp_addr.unwrap_or(self.config.addr);
 
         #[cfg(feature = "http3")]
         let mut h3_server = if listener_plan.http3 {
@@ -412,15 +491,15 @@ impl Proxy {
 
         loop {
             tokio::select! {
-                result = accept_tcp(listener.as_ref()) => {
-                    let (stream, remote_addr) = match result {
+                result = accept_client(listener.as_ref()) => {
+                    let (stream, client) = match result {
                         Ok(conn) => conn,
                         Err(e) => {
                             tracing::warn!("Failed to accept connection: {e}");
                             continue;
                         }
                     };
-                    let context = HttpContext::new(ClientInfo::Ip(remote_addr));
+                    let context = HttpContext::new(client);
                     let mut handler = CapturingHandler::new(self.config.event_tx.clone())
                         .with_body_capture_limit(self.config.body_capture_limit)
                         .with_body_capture_directory(self.body_capture_directory.clone());
@@ -440,6 +519,23 @@ impl Proxy {
                     let native_pool = Arc::clone(&native_pool);
                     let native_route = native_route.clone();
 
+                    let stream = match stream {
+                        ClientStream::Tcp(stream) => stream,
+                        #[cfg(unix)]
+                        ClientStream::Unix(stream) => {
+                            // `serve` only accepts a Unix listener in forward mode.
+                            tokio::spawn(forward::handle_connection(
+                                stream,
+                                context,
+                                handler,
+                                ca,
+                                native_pool,
+                                native_route,
+                                tcp_addr,
+                            ));
+                            continue;
+                        }
+                    };
                     match &self.config.mode {
                         ProxyMode::Forward => {
                             tokio::spawn(forward::handle_connection(
@@ -449,7 +545,7 @@ impl Proxy {
                                 ca,
                                 native_pool,
                                 native_route,
-                                Some(listen_addr),
+                                tcp_addr,
                             ));
                         }
                         ProxyMode::Reverse { target } => {
@@ -476,7 +572,7 @@ impl Proxy {
                                 ca,
                                 outbound,
                                 upstream_tls,
-                                self.config.addr,
+                                listen_addr,
                             ));
                         }
                         ProxyMode::Dns { .. } => unreachable!("DNS mode uses its own serve loop"),
@@ -849,14 +945,9 @@ fn limit_unsent_bytes(stream: &TcpStream) {
     let _ = stream;
 }
 
-async fn accept_tcp(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+async fn accept_client(listener: Option<&Listener>) -> std::io::Result<(ClientStream, ClientInfo)> {
     match listener {
-        Some(listener) => {
-            let (stream, address) = listener.accept().await?;
-            disable_nagle(&stream);
-            limit_unsent_bytes(&stream);
-            Ok((stream, address))
-        }
+        Some(listener) => listener.accept().await,
         None => std::future::pending().await,
     }
 }
@@ -939,19 +1030,6 @@ mod tests {
     #[tokio::test]
     async fn accepted_tcp_sockets_are_configured() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let _client = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (accepted, _) = accept_tcp(Some(&listener)).await.unwrap();
-        assert!(accepted.nodelay().unwrap());
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert_eq!(
-            socket2::SockRef::from(&accepted)
-                .tcp_notsent_lowat()
-                .unwrap(),
-            TCP_NOTSENT_LOWAT
-        );
-
         let _client = TcpStream::connect(listener.local_addr().unwrap())
             .await
             .unwrap();
