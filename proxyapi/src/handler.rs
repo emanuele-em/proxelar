@@ -776,15 +776,20 @@ impl CapturingHandler {
         let version = req.version();
         let mut headers = req.headers().clone();
         let mut body_bytes = req.body().clone();
+        // The flow this replay creates stays linked to the one it came from.
+        let replay_of = req.replay_of();
 
-        self.captured_request = Some(CapturedRequest::buffered(ProxiedRequest::new(
-            method.clone(),
-            uri.clone(),
-            version,
-            headers.clone(),
-            body_bytes.clone(),
-            now_millis(),
-        )));
+        self.captured_request = Some(CapturedRequest::buffered(
+            ProxiedRequest::new(
+                method.clone(),
+                uri.clone(),
+                version,
+                headers.clone(),
+                body_bytes.clone(),
+                now_millis(),
+            )
+            .with_replay_of(replay_of),
+        ));
 
         if let Some(ref cfg) = self.intercept {
             if cfg.is_enabled() {
@@ -812,15 +817,17 @@ impl CapturingHandler {
                             reconcile_edited_ordered_body_headers(&mut headers, &b);
                         }
                         body_bytes = b;
-                        self.captured_request =
-                            Some(CapturedRequest::buffered(ProxiedRequest::new(
+                        self.captured_request = Some(CapturedRequest::buffered(
+                            ProxiedRequest::new(
                                 method.clone(),
                                 uri.clone(),
                                 version,
                                 headers.clone(),
                                 body_bytes.clone(),
                                 now_millis(),
-                            )));
+                            )
+                            .with_replay_of(replay_of),
+                        ));
                     }
                     Ok(InterceptDecision::Respond {
                         status,
@@ -2559,7 +2566,7 @@ mod tests {
         let mut handler = CapturingHandler::new(event_tx);
 
         let request = handler
-            .handle_replayed_request(proxied_request())
+            .handle_replayed_request(proxied_request().with_replay_of(Some(7)))
             .await
             .unwrap();
 
@@ -2569,10 +2576,9 @@ mod tests {
         let body = request.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body.as_ref(), b"request body");
         assert!(handler.pending_id.is_some());
-        assert_eq!(
-            handler.take_captured_request().unwrap().uri().path(),
-            "/path"
-        );
+        let captured = handler.take_captured_request().unwrap();
+        assert_eq!(captured.uri().path(), "/path");
+        assert_eq!(captured.replay_of(), Some(7));
     }
 
     #[test]

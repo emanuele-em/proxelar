@@ -417,6 +417,8 @@ pub struct ProxiedRequest {
     #[serde(default)]
     body_metadata: BodyMetadata,
     time: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_of: Option<u64>,
 }
 
 impl ProxiedRequest {
@@ -451,7 +453,26 @@ impl ProxiedRequest {
             body,
             body_metadata,
             time,
+            replay_of: None,
         }
+    }
+
+    /// Mark this request as a replay of the flow with the given ID.
+    ///
+    /// A UI sets it on the request it sends to the proxy's replay channel; the
+    /// proxy keeps it on the request of the resulting flow.
+    #[must_use]
+    pub const fn with_replay_of(mut self, flow_id: Option<u64>) -> Self {
+        self.replay_of = flow_id;
+        self
+    }
+
+    /// Returns the ID of the flow this request was replayed from, if any.
+    ///
+    /// The source flow may no longer exist, for example after traffic was
+    /// cleared.
+    pub const fn replay_of(&self) -> Option<u64> {
+        self.replay_of
     }
 
     /// Returns the HTTP method (GET, POST, etc.).

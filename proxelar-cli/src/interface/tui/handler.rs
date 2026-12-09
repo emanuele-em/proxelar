@@ -191,8 +191,8 @@ pub fn handle_key_event(
         KeyCode::Char('?') => state.show_help = true,
 
         KeyCode::Char('r') => {
-            if let Some(req) = state.selected_request() {
-                if replay_tx.try_send(req.clone()).is_err() {
+            if let Some(req) = state.selected_replay_request() {
+                if replay_tx.try_send(req).is_err() {
                     tracing::warn!("Replay channel full, dropping request");
                 }
             }
@@ -549,8 +549,9 @@ mod tests {
         let (replay_tx, mut replay_rx) = mpsc::channel(1);
         let mut state = AppState::new();
         state.add_event(ProxyEvent::RequestComplete {
-            id: 1,
-            request: Box::new(request(Bytes::from_static(b"body"))),
+            id: 41,
+            // Itself a replay: the new replay must point at this flow.
+            request: Box::new(request(Bytes::from_static(b"body")).with_replay_of(Some(7))),
             response: Box::new(ProxiedResponse::new(
                 http::StatusCode::OK,
                 Version::HTTP_11,
@@ -568,5 +569,6 @@ mod tests {
         let replayed = replay_rx.try_recv().unwrap();
         assert_eq!(replayed.uri().path(), "/path");
         assert_eq!(replayed.body().as_ref(), b"body");
+        assert_eq!(replayed.replay_of(), Some(41));
     }
 }

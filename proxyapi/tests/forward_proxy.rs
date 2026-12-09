@@ -1613,13 +1613,16 @@ async fn forward_proxy_replays_captured_request_through_proxy_loop() {
         proxyapi::header::from_http(&headers),
         Bytes::new(),
         10,
-    );
+    )
+    .with_replay_of(Some(7));
     replay_tx.send(req).await.unwrap();
 
     match recv_request_complete(&mut event_rx).await {
         ProxyEvent::RequestComplete {
             request, response, ..
         } => {
+            // The new flow names the flow it was replayed from.
+            assert_eq!(request.replay_of(), Some(7));
             assert_eq!(request.uri().path(), "/replayed");
             assert_eq!(request.uri().query(), Some("from=ui"));
             assert_eq!(request.headers().get("x-replay"), Some(b"yes".as_slice()));

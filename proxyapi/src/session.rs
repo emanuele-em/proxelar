@@ -148,6 +148,7 @@ impl RedactionPolicy {
             request.body_metadata(),
             request.time(),
         )
+        .with_replay_of(request.replay_of())
     }
 
     fn redact_response(&self, response: &ProxiedResponse) -> ProxiedResponse {
@@ -1251,6 +1252,32 @@ mod tests {
 
         let default_recorder = SessionRecorder::default();
         assert!(default_recorder.session().created_at > 0);
+    }
+
+    #[test]
+    fn replay_source_survives_serialization_and_redaction() {
+        let request = ProxiedRequest::new(
+            Method::GET,
+            "http://example.test/items?secret=1".parse().unwrap(),
+            Version::HTTP_11,
+            HeaderBlock::new(),
+            Bytes::new(),
+            1,
+        );
+        // Requests that are not replays keep the shape older sessions have.
+        let saved = serde_json::to_string(&request).unwrap();
+        assert!(!saved.contains("replay_of"), "{saved}");
+        let restored: ProxiedRequest = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.replay_of(), None);
+
+        let replay = request.with_replay_of(Some(3));
+        let saved = serde_json::to_string(&replay).unwrap();
+        let restored: ProxiedRequest = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.replay_of(), Some(3));
+        let policy = RedactionPolicy::new(std::iter::empty::<&str>(), ["secret"]);
+        let redacted = policy.redact_request(&replay);
+        assert_ne!(redacted.uri(), replay.uri());
+        assert_eq!(redacted.replay_of(), Some(3));
     }
 
     #[test]

@@ -846,6 +846,7 @@
                         e.stopPropagation();
                         sendWs({
                             type: 'Replay',
+                            source: row.id,
                             method: row.request.method || 'GET',
                             uri: row.request.uri || '',
                             headers: row.request.headers || {},
@@ -881,7 +882,8 @@
         let body = null;
         let side = activeTab === 'request' ? 'request' : 'response';
         if (activeTab === 'request') {
-            content = (r.request.method || '') + ' ' + (r.request.uri || '') + '\n\n';
+            content = replaySourceLine(r.request) +
+                (r.request.method || '') + ' ' + (r.request.uri || '') + '\n\n';
             headerEntries(r.request.headers).forEach(function(field) {
                 content += field.name + ': ' + headerDisplayValue(field) + '\n';
             });
@@ -916,6 +918,18 @@
                     detailContent.textContent = content + '\n' + tryDecodeBody(body);
                 }
             });
+    }
+
+    // Names the flow a replayed request came from, so the two can be compared.
+    function replaySourceLine(request) {
+        const sourceId = request.replay_of;
+        if (sourceId === undefined || sourceId === null) return '';
+        const source = requests.find(function(flow) { return flow.id === sourceId; });
+        const label = source
+            ? formatTime(source.request.time) + ' ' + (source.request.method || '') + ' ' +
+                parseUri(source.request.uri || '').path
+            : 'no longer in the list';
+        return '\u21bb Replay of flow #' + sourceId + ' (' + label + ')\n';
     }
 
     function renderContentView(prefix, view) {
