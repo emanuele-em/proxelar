@@ -558,6 +558,7 @@ pub struct CapturingHandler {
     intercept: Option<Arc<InterceptConfig>>,
     body_capture_limit: Option<usize>,
     body_capture_directory: Option<std::path::PathBuf>,
+    capture_completion: Option<body::CaptureCompletion>,
     route_rules: Option<Arc<crate::rules::RouteRules>>,
     #[cfg(feature = "scripting")]
     script_engine: Option<Arc<crate::scripting::ScriptEngine>>,
@@ -574,6 +575,7 @@ impl Clone for CapturingHandler {
             intercept: self.intercept.clone(),
             body_capture_limit: self.body_capture_limit,
             body_capture_directory: self.body_capture_directory.clone(),
+            capture_completion: self.capture_completion.clone(),
             route_rules: self.route_rules.clone(),
             #[cfg(feature = "scripting")]
             script_engine: self.script_engine.clone(),
@@ -641,6 +643,7 @@ impl CapturingHandler {
             intercept: None,
             body_capture_limit: DEFAULT_BODY_CAPTURE_LIMIT,
             body_capture_directory: None,
+            capture_completion: None,
             route_rules: None,
             #[cfg(feature = "scripting")]
             script_engine: None,
@@ -666,6 +669,18 @@ impl CapturingHandler {
     #[must_use]
     pub fn with_body_capture_directory(mut self, directory: Option<std::path::PathBuf>) -> Self {
         self.body_capture_directory = directory;
+        self
+    }
+
+    /// Finish disk captures whose client disconnected early.
+    ///
+    /// Off (`None`) by default: a client that stops reading ends the origin
+    /// transfer and its partial capture is discarded. See
+    /// [`CaptureCompletion`](body::CaptureCompletion). Has no effect without
+    /// [`CapturingHandler::with_body_capture_directory`].
+    #[must_use]
+    pub fn with_capture_completion(mut self, completion: Option<body::CaptureCompletion>) -> Self {
+        self.capture_completion = completion;
         self
     }
 
@@ -1084,7 +1099,9 @@ impl CapturingHandler {
         // File creation can await the blocking pool. Keep request ownership on
         // the handler until then so cancellation still emits its completion.
         let response_capture = match &self.body_capture_directory {
-            Some(directory) => BodyCapture::on_disk(self.body_capture_limit, directory).await,
+            Some(directory) => BodyCapture::on_disk(self.body_capture_limit, directory)
+                .await
+                .with_completion(self.capture_completion.clone()),
             None => BodyCapture::new(self.body_capture_limit),
         };
         self.stream_response_with_capture(parts, body, response_capture, true)
@@ -3044,6 +3061,77 @@ mod tests {
             request.into_body().collect().await.unwrap().data,
             Bytes::from_static(b"original")
         );
+    }
+
+    #[tokio::test]
+    async fn disk_capture_of_a_disconnected_client_completes_only_when_configured() {
+        use futures_util::StreamExt as _;
+        use std::io::Read as _;
+
+        let original =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+        for completion in [
+            None,
+            Some(body::CaptureCompletion::new(
+                1,
+                std::time::Duration::from_secs(30),
+            )),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (events, mut receiver) = mpsc::channel(1);
+            let mut handler = CapturingHandler::new(events)
+                .with_body_capture_limit(None)
+                .with_body_capture_directory(Some(directory.path().to_path_buf()))
+                .with_capture_completion(completion.clone());
+            handler.captured_request = Some(CapturedRequest::buffered(proxied_request()));
+            let frames = original
+                .chunks(8192)
+                .map(|chunk| Ok(BodyFrame::Data(Bytes::copy_from_slice(chunk))))
+                .collect::<Vec<_>>();
+            let response = handler
+                .handle_upstream_response(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(
+                            ProxyBody::from_frames(frames)
+                                .with_exact_length(original.len() as u64)
+                                .with_trailer_hint(false),
+                        )
+                        .unwrap(),
+                )
+                .await;
+            // The client reads the start of the response and disconnects.
+            let mut body = response.into_body();
+            assert!(matches!(body.next().await, Some(Ok(BodyFrame::Data(_)))));
+            drop(body);
+
+            let ProxyEvent::RequestComplete {
+                response,
+                body_file,
+                cancelled,
+                ..
+            } = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected completion");
+            };
+            assert!(cancelled);
+            assert!(response.body_metadata().truncated);
+            match completion {
+                Some(_) => {
+                    let mut captured = Vec::new();
+                    (&*body_file.unwrap()).read_to_end(&mut captured).unwrap();
+                    assert_eq!(captured, original);
+                    assert_eq!(response.body_metadata().total_seen, original.len());
+                }
+                None => {
+                    assert!(body_file.is_none());
+                    assert!(response.body_metadata().total_seen < original.len());
+                }
+            }
+        }
     }
 
     #[cfg(feature = "scripting")]

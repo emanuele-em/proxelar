@@ -1,5 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use proxelar_proto::{BodyFrame, BodyResult, CollectedBody};
 use std::collections::VecDeque;
 use std::io::Seek as _;
@@ -13,10 +13,49 @@ pub use proxelar_proto::ProxyBody;
 // A disk capture must bound its memory independently of the total file limit.
 pub(crate) const CAPTURE_BUFFER_SIZE: usize = 64 * 1024;
 
+/// Finishes disk captures whose client disconnected before the end of the
+/// response.
+///
+/// Clients such as manifest readers stop reading a valid response on purpose.
+/// By default the proxy then stops reading the origin and discards the partial
+/// capture. With this policy it keeps reading a response whose declared length
+/// fits [`ProxyConfig::body_capture_limit`](crate::ProxyConfig::body_capture_limit),
+/// so the completion event still carries the complete file. The client never
+/// sees those bytes: the proxy spends origin traffic and an origin connection
+/// on a client that left, which is why the policy is opt-in and bounded.
+///
+/// Attach it with
+/// [`Proxy::with_capture_completion`](crate::Proxy::with_capture_completion) or
+/// [`CapturingHandler::with_capture_completion`](crate::CapturingHandler::with_capture_completion).
+/// It only applies to disk capture. Clones share the same concurrency limit.
+#[derive(Clone, Debug)]
+pub struct CaptureCompletion {
+    permits: Arc<tokio::sync::Semaphore>,
+    timeout: std::time::Duration,
+}
+
+impl CaptureCompletion {
+    /// Finish at most `max_concurrent` captures at once, giving each `timeout`
+    /// from the moment its client disconnected.
+    ///
+    /// A disconnect beyond `max_concurrent`, and a capture that does not finish
+    /// within `timeout`, are discarded as without this policy.
+    #[must_use]
+    pub fn new(max_concurrent: usize, timeout: std::time::Duration) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(
+                max_concurrent.min(tokio::sync::Semaphore::MAX_PERMITS),
+            )),
+            timeout,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BodyCapture {
     inner: Arc<Mutex<BodyCaptureState>>,
     limit: Option<usize>,
+    completion: Option<CaptureCompletion>,
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +97,14 @@ impl BodyCapture {
                 total_seen: 0,
             })),
             limit,
+            completion: None,
         }
+    }
+
+    /// Let a disconnected client's capture finish in the background.
+    pub(crate) fn with_completion(mut self, completion: Option<CaptureCompletion>) -> Self {
+        self.completion = completion;
+        self
     }
 
     pub(crate) async fn on_disk(limit: Option<usize>, directory: &std::path::Path) -> Self {
@@ -177,6 +223,13 @@ impl BodyCapture {
         Poll::Ready(())
     }
 
+    fn is_truncated(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .truncated
+    }
+
     fn mark_truncated(&self) {
         self.inner
             .lock()
@@ -217,16 +270,17 @@ impl BodyCapture {
     }
 }
 
-struct CaptureBody<F: FnOnce()> {
+struct CaptureBody<F: FnOnce() + Send + Unpin + 'static> {
     inner: ProxyBody,
     capture: BodyCapture,
     on_complete: Option<F>,
     pending: Option<BodyResult>,
     offset: usize,
     ending: bool,
+    draining: bool,
 }
 
-impl<F: FnOnce()> CaptureBody<F> {
+impl<F: FnOnce() + Send + Unpin + 'static> CaptureBody<F> {
     fn complete(&mut self) {
         if let Some(on_complete) = self.on_complete.take() {
             on_complete();
@@ -236,7 +290,7 @@ impl<F: FnOnce()> CaptureBody<F> {
 
 impl<F> Stream for CaptureBody<F>
 where
-    F: FnOnce() + Unpin,
+    F: FnOnce() + Send + Unpin + 'static,
 {
     type Item = BodyResult;
 
@@ -285,10 +339,85 @@ where
     }
 }
 
-impl<F: FnOnce()> Drop for CaptureBody<F> {
+impl<F: FnOnce() + Send + Unpin + 'static> Drop for CaptureBody<F> {
     fn drop(&mut self) {
         if self.on_complete.is_none() {
             return;
+        }
+        let (finish_capture, client_incomplete) = {
+            let state = self
+                .capture
+                .inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // A pending frame was read from the origin but not delivered. Its
+            // length cannot prove client completion, even if it was the last.
+            let client_incomplete = self.pending.is_some()
+                || self.inner.may_have_trailers()
+                || self.inner.exact_length() != Some(state.total_seen as u64);
+            let finish_capture = !self.draining
+                && state.disk
+                && !state.truncated
+                && state.file.is_some()
+                && self.inner.exact_length().is_some_and(|length| {
+                    self.capture
+                        .limit
+                        .is_none_or(|limit| length <= limit as u64)
+                        && (state.total_seen < length as usize
+                            || self.pending.is_some()
+                            || !state.flushed)
+                });
+            (finish_capture, client_incomplete)
+        };
+        let completion = self
+            .capture
+            .completion
+            .as_ref()
+            .filter(|_| finish_capture)
+            .and_then(|completion| {
+                let permit = Arc::clone(&completion.permits).try_acquire_owned().ok()?;
+                Some((permit, completion.timeout))
+            });
+        if let Some((permit, timeout)) = completion {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                // The completed file describes the origin response, not what
+                // the client received. Record the disconnect before draining
+                // so the completion event still reports it.
+                if client_incomplete {
+                    self.capture
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .cancelled = true;
+                }
+                // Transfer the existing stream, partial frame and writer rather
+                // than fetching again or buffering the remainder. Only known-size
+                // bodies within the capture limit qualify; open-ended streams keep
+                // ordinary cancellation. A timeout, or a capture that can no
+                // longer be published, drops this body once, without
+                // recursively scheduling another completion attempt.
+                let mut body = Self {
+                    inner: std::mem::replace(&mut self.inner, ProxyBody::empty()),
+                    capture: self.capture.clone(),
+                    on_complete: self.on_complete.take(),
+                    pending: self.pending.take(),
+                    offset: self.offset,
+                    ending: self.ending,
+                    draining: true,
+                };
+                runtime.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::time::timeout(timeout, async {
+                        while let Some(frame) = body.next().await {
+                            if frame.is_err() || body.capture.is_truncated() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                });
+                return;
+            }
         }
         {
             let mut state = self
@@ -296,15 +425,12 @@ impl<F: FnOnce()> Drop for CaptureBody<F> {
                 .inner
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            // A pending frame was read from the origin but not delivered. Its
-            // length cannot prove client completion, even if it was the last.
-            if self.pending.is_some()
-                || self.inner.may_have_trailers()
-                || self.inner.exact_length() != Some(state.total_seen as u64)
-            {
+            if client_incomplete {
                 state.truncated = true;
-                // An upstream body error is distinct from a consumer dropping the stream.
-                state.cancelled = !matches!(&self.pending, Some(Err(_)));
+                // An upstream body error is distinct from a consumer dropping
+                // the stream, unless the consumer already left before a
+                // background completion attempt.
+                state.cancelled |= !matches!(&self.pending, Some(Err(_)));
             }
             if !state.flushed {
                 // Cancelled captures cannot be published. Discard buffered
@@ -334,6 +460,7 @@ where
         pending: None,
         offset: 0,
         ending: false,
+        draining: false,
     })
     .with_trailer_hint(may_have_trailers);
     match exact_length {
@@ -393,7 +520,6 @@ pub fn empty() -> ProxyBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt as _;
     use proxyapi_models::HeaderBlock;
     use std::io::Read as _;
     use tokio::io::AsyncReadExt as _;
@@ -455,6 +581,143 @@ mod tests {
                 assert_eq!(captured, expected);
             } else {
                 assert!(snapshot.file.is_none());
+            }
+        }
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    fn completion() -> CaptureCompletion {
+        CaptureCompletion::new(64, std::time::Duration::from_secs(30))
+    }
+
+    /// A body declaring `length` bytes that yields `frames` in order. `None`
+    /// stalls like an origin that stopped sending.
+    fn scripted_body(frames: Vec<Option<BodyResult>>, length: u64) -> ProxyBody {
+        let stream = futures_util::stream::unfold(frames.into_iter(), |mut frames| async move {
+            match frames.next() {
+                Some(Some(frame)) => Some((frame, frames)),
+                Some(None) => std::future::pending().await,
+                None => None,
+            }
+        });
+        ProxyBody::new(Box::pin(stream))
+            .with_exact_length(length)
+            .with_trailer_hint(false)
+    }
+
+    fn data(length: usize) -> Option<BodyResult> {
+        Some(Ok(BodyFrame::Data(vec![7; length].into())))
+    }
+
+    /// Reads one frame of a disk-captured body, disconnects, and returns the
+    /// capture once its completion ran.
+    async fn disconnect_after_first_frame(
+        frames: Vec<Option<BodyResult>>,
+        limit: Option<usize>,
+        completion: Option<CaptureCompletion>,
+    ) -> BodySnapshot {
+        let directory = tempfile::tempdir().unwrap();
+        let state = BodyCapture::on_disk(limit, directory.path())
+            .await
+            .with_completion(completion);
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let mut body = capture(scripted_body(frames, 100), state.clone(), move || {
+            let _ = done.send(());
+        });
+        assert!(matches!(body.next().await, Some(Ok(BodyFrame::Data(_)))));
+        drop(body);
+        tokio::time::timeout(std::time::Duration::from_secs(5), completed)
+            .await
+            .expect("a disconnected capture must still complete")
+            .unwrap();
+        state.snapshot()
+    }
+
+    #[tokio::test]
+    async fn disconnected_disk_capture_finishes_only_within_its_completion_policy() {
+        let rest = || vec![data(10), data(90)];
+
+        // Without a policy the origin transfer ends with the client.
+        let snapshot = disconnect_after_first_frame(rest(), Some(1000), None).await;
+        assert!(snapshot.cancelled);
+        assert!(snapshot.file.is_none());
+        assert_eq!(snapshot.total_seen, 10);
+
+        // With one, a known length completes, with or without a capture limit.
+        for limit in [Some(1000), None] {
+            let snapshot = disconnect_after_first_frame(rest(), limit, Some(completion())).await;
+            assert!(snapshot.cancelled);
+            assert_eq!(snapshot.total_seen, 100);
+            let mut bytes = Vec::new();
+            (&*snapshot.file.unwrap()).read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, [7; 100]);
+        }
+
+        // An origin that fails or stalls after the client left publishes nothing.
+        let failure = Some(Err(proxelar_proto::ProtocolError::new(
+            proxelar_proto::ErrorKind::Io,
+            "origin reset",
+        )));
+        let snapshot =
+            disconnect_after_first_frame(vec![data(10), failure], Some(1000), Some(completion()))
+                .await;
+        assert!(snapshot.cancelled);
+        assert!(snapshot.file.is_none());
+        let brief = CaptureCompletion::new(64, std::time::Duration::from_millis(50));
+        let snapshot =
+            disconnect_after_first_frame(vec![data(10), None], Some(1000), Some(brief)).await;
+        assert!(snapshot.cancelled);
+        assert!(snapshot.file.is_none());
+
+        // Clones share the limit: while one capture is finishing, the next
+        // disconnect is discarded at once.
+        let single = CaptureCompletion::new(1, std::time::Duration::from_secs(60));
+        let directory = tempfile::tempdir().unwrap();
+        let stalled = BodyCapture::on_disk(Some(1000), directory.path())
+            .await
+            .with_completion(Some(single.clone()));
+        let mut body = capture(scripted_body(vec![data(10), None], 100), stalled, || {});
+        assert!(matches!(body.next().await, Some(Ok(BodyFrame::Data(_)))));
+        drop(body);
+        let snapshot = disconnect_after_first_frame(rest(), Some(1000), Some(single)).await;
+        assert!(snapshot.cancelled);
+        assert!(snapshot.file.is_none());
+        assert_eq!(snapshot.total_seen, 10);
+    }
+
+    #[tokio::test]
+    async fn finite_disk_capture_finishes_after_reader_disconnects() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected =
+            std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock")).unwrap();
+        // Both cases read a real file. Only a response that fits the configured
+        // disk limit may retain its stream after the consumer disconnects.
+        for limit in [expected.len(), expected.len() - 1] {
+            let state = BodyCapture::on_disk(Some(limit), directory.path())
+                .await
+                .with_completion(Some(completion()));
+            let (done, completed) = tokio::sync::oneshot::channel();
+            let mut body = capture(lockfile_body().await, state.clone(), move || {
+                let _ = done.send(());
+            });
+            assert!(matches!(body.next().await, Some(Ok(BodyFrame::Data(_)))));
+            drop(body);
+            tokio::time::timeout(std::time::Duration::from_secs(2), completed)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot = state.snapshot();
+            assert!(snapshot.bytes.is_empty());
+            // The client left early in both cases, even when the file is complete.
+            assert!(snapshot.cancelled);
+            if limit == expected.len() {
+                let mut bytes = Vec::new();
+                (&*snapshot.file.unwrap()).read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, expected);
+                assert_eq!(snapshot.total_seen, expected.len());
+            } else {
+                assert!(snapshot.file.is_none());
+                assert!(snapshot.total_seen < expected.len());
             }
         }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
