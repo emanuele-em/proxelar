@@ -90,6 +90,52 @@ async fn native_connect_and_captured_stream_inspect_each_tcp_http_protocol() {
 }
 
 #[tokio::test]
+async fn captured_tls_certificate_matches_sni_or_original_ip() {
+    let context = Context::new();
+    for (name, enable_sni, valid) in [
+        ("proxel.ar", true, true),
+        ("127.0.0.1", true, true),
+        ("proxel.ar", false, false),
+    ] {
+        let (client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(handle_captured_stream(
+            server,
+            HttpContext::new(crate::ClientInfo::Ip("127.0.0.1:23456".parse().unwrap())),
+            context.handler.clone(),
+            context.ca.clone(),
+            context.pool(),
+            None,
+            None,
+            "127.0.0.1:443".parse().unwrap(),
+        ));
+        let mut config = context.tls.clone();
+        config.enable_sni = enable_sni;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(name.try_into().unwrap(), client),
+        )
+        .await
+        .unwrap();
+        task.abort();
+        if valid {
+            result.unwrap_or_else(|error| panic!("TLS certificate for {name}: {error}"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::NotValidForName
+                        | rustls::CertificateError::NotValidForNameContext { .. }
+                ))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
 async fn captured_raw_stream_forwards_initial_bytes_and_records_close() {
     let mut context = Context::new();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
