@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -612,14 +612,20 @@ impl Http1Client {
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        Self::spawn(io, config, || {})
+    }
+
+    fn spawn<I>(io: I, config: ConnectionConfig, on_close: impl FnOnce() + Send + 'static) -> Self
+    where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (command_tx, command_rx) = mpsc::channel(1);
         let availability = Arc::new(Semaphore::new(1));
-        tokio::spawn(run_client(
-            Box::new(io),
-            command_rx,
-            config,
-            Arc::clone(&availability),
-        ));
+        let driver_availability = Arc::clone(&availability);
+        tokio::spawn(async move {
+            run_client(Box::new(io), command_rx, config, driver_availability).await;
+            on_close();
+        });
         Self {
             command_tx,
             availability,
@@ -1179,8 +1185,12 @@ pub trait Http1Connector: Send + Sync + 'static {
 pub struct Http1Pool<C> {
     connector: Arc<C>,
     config: ConnectionConfig,
-    entries: Mutex<HashMap<PoolKey, PoolEntry>>,
+    entries: Arc<PoolEntries>,
 }
+
+// No map operation awaits. A synchronous mutex lets a canceled dial release
+// its reference and retire the unused entry together in Drop.
+type PoolEntries = StdMutex<HashMap<PoolKey, PoolEntry>>;
 
 const MAX_POOLED_CONNECTIONS_PER_KEY: usize = 5;
 
@@ -1195,6 +1205,30 @@ impl Default for PoolEntry {
             clients: Vec::new(),
             connect_lock: Arc::new(Mutex::new(())),
         }
+    }
+}
+
+struct ConnectLease<'a> {
+    entries: &'a PoolEntries,
+    key: &'a PoolKey,
+    lock: Option<Arc<Mutex<()>>>,
+}
+
+impl Drop for ConnectLease<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.entries.lock().unwrap();
+        // Two canceled requests must not each see the other's lock reference
+        // and both leave the empty entry behind.
+        drop(self.lock.take());
+        remove_empty_pool_entry(&mut entries, self.key);
+    }
+}
+
+fn remove_empty_pool_entry(entries: &mut HashMap<PoolKey, PoolEntry>, key: &PoolKey) {
+    if entries.get(key).is_some_and(|entry| {
+        entry.clients.is_empty() && Arc::strong_count(&entry.connect_lock) == 1
+    }) {
+        entries.remove(key);
     }
 }
 
@@ -1217,7 +1251,7 @@ where
         Self {
             connector: Arc::new(connector),
             config,
-            entries: Mutex::new(HashMap::new()),
+            entries: Arc::default(),
         }
     }
 
@@ -1249,11 +1283,11 @@ where
             match outcome {
                 Ok(response) => return Ok(response),
                 Err(ClientSendError::Failed(error)) => {
-                    self.remove_if_current(&key, &client).await;
+                    self.remove_if_current(&key, &client);
                     return Err(error);
                 }
                 Err(ClientSendError::NotSent(returned_request)) => {
-                    self.remove_if_current(&key, &client).await;
+                    self.remove_if_current(&key, &client);
                     // Only a stale pooled connection warrants a transparent
                     // retry. Repeatedly retrying an immediately closed fresh
                     // connection would create an unbounded reconnect loop.
@@ -1270,24 +1304,43 @@ where
 
     async fn acquire(&self, key: &PoolKey) -> Result<PoolChoice, ProtocolError> {
         let choice = {
-            let mut entries = self.entries.lock().await;
+            let mut entries = self.entries.lock().unwrap();
             choose_pool_client(entries.entry(key.clone()).or_default())
         };
         let PoolChoice::Connect(connect_lock) = choice else {
             return Ok(choice);
         };
 
-        let _connect_guard = connect_lock.lock().await;
+        let lease = ConnectLease {
+            entries: &self.entries,
+            key,
+            lock: Some(connect_lock),
+        };
+        let _connect_guard = lease.lock.as_ref().unwrap().lock().await;
         {
-            let mut entries = self.entries.lock().await;
-            let choice = choose_pool_client(entries.entry(key.clone()).or_default());
+            let mut entries = self.entries.lock().unwrap();
+            // The lease keeps this authority's dial gate present until both
+            // holders and waiters have finished with it.
+            let choice = choose_pool_client(entries.get_mut(key).unwrap());
             if !matches!(choice, PoolChoice::Connect(_)) {
                 return Ok(choice);
             }
         }
 
         let io = self.connector.connect(key.clone()).await?;
-        let client = Http1Client::new(io, self.config);
+        let entries = Arc::downgrade(&self.entries);
+        let closed_key = key.clone();
+        let client = Http1Client::spawn(io, self.config, move || {
+            // Driver exit handles successful Connection: close and idle EOF,
+            // which need not be followed by another request to this authority.
+            if let Some(entries) = entries.upgrade() {
+                let mut entries = entries.lock().unwrap();
+                if let Some(entry) = entries.get_mut(&closed_key) {
+                    entry.clients.retain(|client| !client.is_closed());
+                }
+                remove_empty_pool_entry(&mut entries, &closed_key);
+            }
+        });
         let permit = Arc::clone(&client.availability)
             .try_acquire_owned()
             .map_err(|_| {
@@ -1297,17 +1350,21 @@ where
                 )
             })?;
         {
-            let mut entries = self.entries.lock().await;
-            let clients = &mut entries.entry(key.clone()).or_default().clients;
-            if clients.len() >= MAX_POOLED_CONNECTIONS_PER_KEY {
-                // A pool bounds connections retained for reuse, not concurrent
-                // downloads. Removing our handle leaves an active driver and
-                // its response body alive; it closes after that response rather
-                // than returning to this pool. A stalled consumer therefore
-                // cannot make unrelated requests wait for an upstream slot.
-                clients.remove(0);
+            let mut entries = self.entries.lock().unwrap();
+            // Check under the same lock as driver cleanup: an immediately
+            // closed connection must not be published after it was retired.
+            if !client.is_closed() {
+                let clients = &mut entries.get_mut(key).unwrap().clients;
+                if clients.len() >= MAX_POOLED_CONNECTIONS_PER_KEY {
+                    // A pool bounds connections retained for reuse, not concurrent
+                    // downloads. Removing our handle leaves an active driver and
+                    // its response body alive; it closes after that response rather
+                    // than returning to this pool. A stalled consumer therefore
+                    // cannot make unrelated requests wait for an upstream slot.
+                    clients.remove(0);
+                }
+                clients.push(client.clone());
             }
-            clients.push(client.clone());
         }
         Ok(PoolChoice::Reserved(ClientReservation {
             client,
@@ -1316,19 +1373,20 @@ where
         }))
     }
 
-    async fn remove_if_current(&self, key: &PoolKey, failed: &Http1Client) {
-        let mut entries = self.entries.lock().await;
+    fn remove_if_current(&self, key: &PoolKey, failed: &Http1Client) {
+        let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.get_mut(key) {
             entry
                 .clients
                 .retain(|client| !client.same_connection(failed));
         }
+        remove_empty_pool_entry(&mut entries, key);
     }
 
     pub async fn len(&self) -> usize {
         self.entries
             .lock()
-            .await
+            .unwrap()
             .values()
             .filter(|entry| !entry.clients.is_empty())
             .count()
@@ -1337,7 +1395,7 @@ where
     pub async fn is_empty(&self) -> bool {
         self.entries
             .lock()
-            .await
+            .unwrap()
             .values()
             .all(|entry| entry.clients.is_empty())
     }
@@ -1358,4 +1416,158 @@ fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
         return PoolChoice::Reserved(reservation);
     }
     PoolChoice::Connect(Arc::clone(&entry.connect_lock))
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::RequestHead;
+    use http::Uri;
+    use proxyapi_models::HeaderBlock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::DuplexStream;
+
+    struct ScriptedOrigin {
+        peers: mpsc::UnboundedSender<DuplexStream>,
+        connections: AtomicUsize,
+        hold_second: bool,
+    }
+
+    impl Http1Connector for ScriptedOrigin {
+        fn connect(&self, _: PoolKey) -> BoxFuture<'static, Result<BoxIo, ProtocolError>> {
+            let (client, peer) = tokio::io::duplex(4096);
+            let number = self.connections.fetch_add(1, Ordering::Relaxed);
+            let hold = self.hold_second && number == 1;
+            self.peers.send(peer).unwrap();
+            Box::pin(async move {
+                if hold {
+                    std::future::pending::<()>().await;
+                }
+                Ok(Box::new(client) as BoxIo)
+            })
+        }
+    }
+
+    fn request() -> ProxyRequest {
+        let mut headers = HeaderBlock::new();
+        headers.add("Host", "127.0.0.1").unwrap();
+        ProxyRequest::new(
+            RequestHead::new(
+                Method::GET,
+                Uri::from_static("/"),
+                Version::HTTP_11,
+                headers,
+            ),
+            ProxyBody::empty(),
+        )
+    }
+
+    fn pool_key(port: u16) -> PoolKey {
+        PoolKey {
+            destination: format!("127.0.0.1:{port}"),
+            tls: false,
+            outbound_route: None,
+        }
+    }
+
+    async fn close_response(peer: &mut DuplexStream) {
+        let mut tail = [0; 4];
+        while tail != *b"\r\n\r\n" {
+            tail.rotate_left(1);
+            tail[3] = peer.read_u8().await.unwrap();
+        }
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    }
+
+    async fn finish_close(peer: &mut DuplexStream, response: ProxyResponse) {
+        peer.write_all(b"ok").await.unwrap();
+        assert_eq!(response.body.collect().await.unwrap().data, "ok");
+        // The driver drops its I/O and retires the pool slot before this
+        // single-threaded test next runs.
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn pool_reclaims_closed_authorities() {
+        let (peers_tx, mut peers) = mpsc::unbounded_channel();
+        let pool = Http1Pool::new(
+            ScriptedOrigin {
+                peers: peers_tx,
+                connections: AtomicUsize::new(0),
+                hold_second: false,
+            },
+            ConnectionConfig::default(),
+        );
+
+        for unique in [false, true] {
+            for i in 0..32 {
+                let port = if unique { 10000 + i } else { 10000 };
+                let (response, mut peer) =
+                    tokio::join!(pool.send(pool_key(port), request()), async {
+                        let mut peer = peers.recv().await.unwrap();
+                        close_response(&mut peer).await;
+                        peer
+                    });
+                finish_close(&mut peer, response.unwrap()).await;
+            }
+        }
+        let entries = pool.entries.try_lock().unwrap();
+        assert!(entries.is_empty(), "closed authorities were retained");
+    }
+
+    #[tokio::test]
+    async fn pool_last_close_preserves_pending_connect_gate() {
+        let (peers_tx, mut peers) = mpsc::unbounded_channel();
+        let pool = Http1Pool::new(
+            ScriptedOrigin {
+                peers: peers_tx,
+                connections: AtomicUsize::new(0),
+                hold_second: true,
+            },
+            ConnectionConfig::default(),
+        );
+        let key = pool_key(10000);
+        let (first, mut original) = tokio::join!(pool.send(key.clone(), request()), async {
+            let mut peer = peers.recv().await.unwrap();
+            close_response(&mut peer).await;
+            peer
+        });
+
+        // Keep a dial pending while the last existing connection finishes.
+        let mut dialing = Box::pin(pool.send(key.clone(), request()));
+        assert!(futures_util::poll!(dialing.as_mut()).is_pending());
+        let pending_origin = peers.try_recv().unwrap();
+        finish_close(&mut original, first.unwrap()).await;
+        assert!(pool.entries.try_lock().unwrap()[&key].clients.is_empty());
+
+        let mut queued = Box::pin(pool.send(key.clone(), request()));
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+        assert!(
+            peers.try_recv().is_err(),
+            "a new gate admitted a second dial"
+        );
+
+        drop(dialing);
+        drop(pending_origin);
+        assert!(pool.entries.try_lock().unwrap().contains_key(&key));
+        drop(queued);
+        assert!(pool.entries.try_lock().unwrap().is_empty());
+    }
+
+    struct FailingConnector;
+
+    impl Http1Connector for FailingConnector {
+        fn connect(&self, _: PoolKey) -> BoxFuture<'static, Result<BoxIo, ProtocolError>> {
+            Box::pin(async { Err(ProtocolError::new(ErrorKind::Io, "connection refused")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_reclaims_authority_after_failed_connect() {
+        let pool = Http1Pool::new(FailingConnector, ConnectionConfig::default());
+        assert!(pool.send(pool_key(10000), request()).await.is_err());
+        assert!(pool.entries.try_lock().unwrap().is_empty());
+    }
 }
