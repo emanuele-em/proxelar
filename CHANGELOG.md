@@ -15,6 +15,7 @@
 
 ### Bug fixes
 
+- Fixed HTTP/1 connection pools retaining closed origins and failed connection attempts until the same destination was requested again. Unused entries are released without interrupting active downloads or pending connections.
 - Fixed HTTPS over WireGuard being rejected by clients that verify DNS hostnames. TLS connections over TCP now get certificates for the name sent in ClientHello, and still use the destination IP when the client omits that name. ([#281](https://github.com/emanuele-em/proxelar/pull/281) by @pirate)
 - Mark exchanges that end before response headers as proxy-generated in capture events, so inspectors do not report the placeholder `502` as an origin response. ([#282](https://github.com/emanuele-em/proxelar/pull/282) by @pirate)
 
