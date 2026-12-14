@@ -27,7 +27,7 @@ semver = { version = "1", features = ["serde"], optional = true }
 sha2 = { version = "0.11", optional = true }
 # Body (de)compression for the Lua scripting hooks (gzip/deflate + brotli).
 flate2 = "1.1"
-brotli = "9"
+burli = "0.3.9"
 zstd = "0.14"
 encoding_rs = "0.8"
 http = "1.4"
