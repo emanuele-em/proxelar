@@ -51,7 +51,7 @@ impl Codec {
                 }
             }
             Self::Brotli => {
-                brotli::Decompressor::new(data, 4096).read_to_end(&mut out)?;
+                out = burli::decompress(data).map_err(io::Error::other)?;
             }
         }
         Ok(out)
@@ -71,15 +71,7 @@ impl Codec {
                 enc.write_all(data)?;
                 enc.finish()
             }
-            Self::Brotli => {
-                let mut out = Vec::new();
-                {
-                    let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
-                    enc.write_all(data)?;
-                    enc.flush()?;
-                }
-                Ok(out)
-            }
+            Self::Brotli => burli::compress(data, 5).map_err(io::Error::other),
         }
     }
 }

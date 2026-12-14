@@ -138,7 +138,7 @@ pub fn decode_body(headers: &HeaderBlock, body: &[u8]) -> Result<Bytes, ContentE
 fn decode_one(encoding: &str, body: &[u8]) -> Result<Vec<u8>, ContentError> {
     let reader: Box<dyn Read> = match encoding {
         "gzip" | "x-gzip" => Box::new(flate2::read::GzDecoder::new(body)),
-        "br" => Box::new(brotli::Decompressor::new(body, 4096)),
+        "br" => return decode_brotli(body),
         "zstd" => Box::new(zstd::stream::read::Decoder::new(body).map_err(|source| {
             ContentError::Decode {
                 encoding: encoding.to_owned(),
@@ -149,6 +149,16 @@ fn decode_one(encoding: &str, body: &[u8]) -> Result<Vec<u8>, ContentError> {
         unsupported => return Err(ContentError::UnsupportedEncoding(unsupported.to_owned())),
     };
     read_limited(reader, encoding)
+}
+
+fn decode_brotli(body: &[u8]) -> Result<Vec<u8>, ContentError> {
+    burli::decompress_with_limit(body, MAX_DECODED_BYTES).map_err(|error| match error {
+        burli::BurliError::OutputLimitExceeded { .. } => ContentError::TooLarge,
+        error => ContentError::Decode {
+            encoding: "br".to_owned(),
+            source: io::Error::other(error),
+        },
+    })
 }
 
 fn decode_deflate(body: &[u8]) -> Result<Vec<u8>, ContentError> {
@@ -863,11 +873,7 @@ mod tests {
         gzip.write_all(payload).unwrap();
         let gzip = gzip.finish().unwrap();
 
-        let mut brotli = Vec::new();
-        {
-            let mut writer = brotli::CompressorWriter::new(&mut brotli, 4096, 5, 22);
-            writer.write_all(payload).unwrap();
-        }
+        let brotli = burli::compress(payload, 5).unwrap();
         let zstd = zstd::stream::encode_all(payload.as_slice(), 1).unwrap();
         let mut deflate =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());

@@ -13,6 +13,10 @@
 - **Finish disk captures after a client disconnects:** with `Proxy::with_capture_completion` (or `CapturingHandler::with_capture_completion`), when a client stops reading a response before its end, the proxy keeps reading it from the origin, so `ProxyEvent::RequestComplete::body_file` still holds the complete body. This applies to disk capture of responses with a known length that fits `ProxyConfig::body_capture_limit`. `CaptureCompletion::new` sets how many captures finish at once and how long each may take; beyond either, the capture is discarded as before. `cancelled` stays `true` for these exchanges, because the client did not receive the whole response. Off by default.
 - **Replays linked to their source:** a replayed request now records the flow it was replayed from. The TUI and web GUI show it at the top of the request detail, with the time, method and path of the original while it is still in the list. Session files and the API carry it as `replay_of` on the request, and `/api/v1/flows/{id}/replay` sets it. In the Rust API, set it with `ProxiedRequest::with_replay_of` on the request you send to the replay channel and read it with `ProxiedRequest::replay_of`. ([#208](https://github.com/emanuele-em/proxelar/issues/208))
 
+### Changed
+
+- Brotli bodies are decoded and encoded with `burli`, a Brotli codec in safe Rust, instead of `brotli`. Decoding `br` bodies for Lua hooks and the traffic views is 1.1 to 2.4 times as fast, and re-encoding a hook's result at quality 5 is 1.3 to 3.2 times as fast, for bodies of 1 KiB to 1.7 MiB. Re-encoded bodies can be up to 4% larger. A `br` body with bytes after the end of its Brotli stream no longer decodes, so Lua hooks get it unchanged, as with other bodies that fail to decode.
+
 ## [0.9.0] - 2026-12-04
 
 ### New features
