@@ -16,6 +16,7 @@
 ### Bug fixes
 
 - Fixed HTTPS over WireGuard being rejected by clients that verify DNS hostnames. TLS connections over TCP now get certificates for the name sent in ClientHello, and still use the destination IP when the client omits that name.
+- Mark exchanges that end before response headers as proxy-generated in capture events, so inspectors do not report the placeholder `502` as an origin response.
 
 ## [0.9.0] - 2026-12-04
 

@@ -947,6 +947,10 @@ async fn h2_reset_before_origin_headers_completes_intercepted_request() {
     assert!(cancelled);
     assert!(response.body_metadata().truncated);
     assert_eq!(response.status(), http::StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.headers().get("x-proxelar-proxy-error"),
+        Some(b"exchange ended before response headers".as_slice()),
+    );
     drop(upstream);
     shutdown_tx.send(()).unwrap();
     proxy.await.unwrap().unwrap();

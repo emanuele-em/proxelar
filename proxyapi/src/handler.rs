@@ -605,11 +605,13 @@ impl Drop for CapturingHandler {
         // of the request: a client cancel (an HTTP/2 RST_STREAM drops the service
         // future even while it awaits the origin's headers) or an error path that
         // returns without a response. Normal response and WebSocket paths take
-        // the request out first, so they never get here.
+        // the request out first, so they never get here. The placeholder
+        // response is for event consumers, not a status received from the origin.
+        let headers = proxy_error_headers(&"exchange ended before response headers");
         let response = ProxiedResponse::new_with_body_metadata(
             http::StatusCode::BAD_GATEWAY,
             request.version(),
-            HeaderBlock::new(),
+            crate::header::from_http(&headers),
             Bytes::new(),
             BodyMetadata {
                 truncated: true,
