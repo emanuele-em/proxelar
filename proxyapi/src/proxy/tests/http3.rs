@@ -210,7 +210,7 @@ impl TestEndpoint {
     }
 
     async fn bind(address: &str, authority: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(crate::ca::Ssl::load_or_generate(dir.path()).unwrap());
         let cert = tempfile::NamedTempFile::new().unwrap();
@@ -447,7 +447,7 @@ impl ServerCertVerifier for RecordingVerifier {
 
 #[tokio::test]
 async fn h3_handshake_sends_the_proxy_ca_after_the_leaf() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_ring_provider();
     let dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(crate::ca::Ssl::load_or_generate(dir.path()).unwrap());
     use rustls::pki_types::pem::PemObject as _;

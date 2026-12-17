@@ -99,7 +99,7 @@ mod unix {
     }
 
     pub(super) async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        proxyapi::install_ring_provider();
 
         // A socket file left by an earlier run would make the bind fail.
         let _ = std::fs::remove_file(SOCKET);

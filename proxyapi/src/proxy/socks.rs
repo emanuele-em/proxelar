@@ -413,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_mode_tunnels_unknown_tcp_streams() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = upstream.local_addr().unwrap();
         let upstream_task = tokio::spawn(async move {

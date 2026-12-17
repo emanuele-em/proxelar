@@ -27,7 +27,7 @@ use support::isolated_loopback_addr;
 
 #[tokio::test]
 async fn test_start_with_handler_starts_and_shuts_down() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -65,7 +65,7 @@ async fn test_start_with_handler_starts_and_shuts_down() {
 
 #[tokio::test]
 async fn test_start_with_handler_forwards_http_through_custom_handler() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle) = start_proxy_with_handler(PassThroughHandler).await;
 
@@ -94,7 +94,7 @@ async fn test_start_with_handler_forwards_http_through_custom_handler() {
 
 #[tokio::test]
 async fn test_start_with_handler_short_circuits_blocked_host() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle) = start_proxy_with_handler(BlockHostHandler {
         blocked_host: upstream_addr.to_string(),
@@ -125,7 +125,7 @@ async fn test_start_with_handler_short_circuits_blocked_host() {
 
 #[tokio::test]
 async fn test_start_with_handler_request_mutation_reaches_upstream() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle) = start_proxy_with_handler(AddHeaderHandler {
         header_name: "x-injected",
@@ -158,7 +158,7 @@ async fn test_start_with_handler_request_mutation_reaches_upstream() {
 
 #[tokio::test]
 async fn test_start_with_handler_rejects_reverse_mode() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -185,7 +185,7 @@ async fn test_start_with_handler_rejects_reverse_mode() {
 
 #[tokio::test]
 async fn test_start_with_handler_rejects_route_rules() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -211,7 +211,7 @@ async fn test_start_with_handler_rejects_route_rules() {
 
 #[tokio::test]
 async fn test_start_with_handler_rejects_capturing_config() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let ca_dir = tempfile::tempdir().unwrap();
     let config = || {
         let (event_tx, _event_rx) = mpsc::channel(1);
@@ -252,7 +252,7 @@ async fn test_start_with_handler_rejects_capturing_config() {
 
 #[tokio::test]
 async fn test_start_with_handler_forwards_allowed_raw_tunnel() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let (echo_addr, echo_shutdown) = start_raw_echo_server().await;
     let handler = TunnelPolicyHandler {
@@ -304,7 +304,7 @@ async fn test_start_with_handler_forwards_allowed_raw_tunnel() {
 
 #[tokio::test]
 async fn test_start_with_handler_closes_denied_raw_tunnel() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     // The proxy must never dial this listener: the accept() at the end
     // would see the connection in the backlog.
@@ -367,7 +367,7 @@ async fn test_start_with_handler_closes_denied_raw_tunnel() {
 
 #[tokio::test]
 async fn test_serve_with_handler_serves_a_pre_bound_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -427,7 +427,7 @@ async fn test_serve_with_handler_serves_a_pre_bound_listener() {
 #[cfg(unix)]
 #[tokio::test]
 async fn test_serve_with_handler_identifies_unix_socket_clients() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let (echo_addr, echo_shutdown) = start_raw_echo_server().await;
     let handler = TunnelPolicyHandler {

@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn idle_h3_flow_closes_its_queue_and_reports_its_generation() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_ring_provider();
     let dir = tempfile::tempdir().unwrap();
     let ca = Arc::new(Ssl::load_or_generate(dir.path()).unwrap());
     let (events, _events) = mpsc::channel(4);

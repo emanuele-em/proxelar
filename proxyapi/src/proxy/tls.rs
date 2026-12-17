@@ -69,7 +69,7 @@ fn path_to_policy(
 }
 
 pub(super) fn build_client_config(config: &UpstreamTlsConfig) -> Result<ClientConfig, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     let verifier = build_server_verifier(config, Arc::clone(&provider))?;
     Ok(rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
@@ -82,7 +82,7 @@ pub(super) fn build_client_config(config: &UpstreamTlsConfig) -> Result<ClientCo
 pub(super) fn h3_server_verifier(
     config: &UpstreamTlsConfig,
 ) -> Result<Arc<dyn ServerCertVerifier>, Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider());
     build_server_verifier(config, provider)
 }
 

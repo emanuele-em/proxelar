@@ -179,7 +179,7 @@ struct ComparisonResult {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let options = parse_options()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -215,7 +215,7 @@ fn verify_certificate_key_pair(
         .map_err(|error| crate::error::Error::Other(error.to_string()))?;
     let private_key = PrivateKeyDer::from_pem_slice(private_key_pem)
         .map_err(|error| crate::error::Error::Other(error.to_string()))?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider();
     rustls::sign::CertifiedKey::from_der(vec![certificate], private_key, &provider)?;
     Ok(())
 }
@@ -388,7 +388,7 @@ mod tests {
 
         let first = ssl.gen_cert(&authority).unwrap();
         let second = ssl.gen_cert(&authority).unwrap();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(first.private_key_der.clone()));
         rustls::sign::CertifiedKey::from_der(vec![first.certificate], key, &provider).unwrap();
 
