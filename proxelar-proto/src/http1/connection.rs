@@ -1194,40 +1194,37 @@ type PoolEntries = StdMutex<HashMap<PoolKey, PoolEntry>>;
 
 const MAX_POOLED_CONNECTIONS_PER_KEY: usize = 5;
 
+#[derive(Default)]
 struct PoolEntry {
     clients: Vec<Http1Client>,
     connect_lock: Arc<Mutex<()>>,
-}
-
-impl Default for PoolEntry {
-    fn default() -> Self {
-        Self {
-            clients: Vec::new(),
-            connect_lock: Arc::new(Mutex::new(())),
-        }
-    }
+    // Counts the active dial and all waiters, including canceled futures until Drop.
+    pending: usize,
 }
 
 struct ConnectLease<'a> {
     entries: &'a PoolEntries,
     key: &'a PoolKey,
-    lock: Option<Arc<Mutex<()>>>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl Drop for ConnectLease<'_> {
     fn drop(&mut self) {
         let mut entries = self.entries.lock().unwrap();
-        // Two canceled requests must not each see the other's lock reference
-        // and both leave the empty entry behind.
-        drop(self.lock.take());
+        // A lease pins its entry even when the last connection closes.
+        entries
+            .get_mut(self.key)
+            .expect("leased pool entry")
+            .pending -= 1;
         remove_empty_pool_entry(&mut entries, self.key);
     }
 }
 
 fn remove_empty_pool_entry(entries: &mut HashMap<PoolKey, PoolEntry>, key: &PoolKey) {
-    if entries.get(key).is_some_and(|entry| {
-        entry.clients.is_empty() && Arc::strong_count(&entry.connect_lock) == 1
-    }) {
+    if entries
+        .get(key)
+        .is_some_and(|entry| entry.clients.is_empty() && entry.pending == 0)
+    {
         entries.remove(key);
     }
 }
@@ -1236,11 +1233,6 @@ struct ClientReservation {
     client: Http1Client,
     permit: OwnedSemaphorePermit,
     reused: bool,
-}
-
-enum PoolChoice {
-    Reserved(ClientReservation),
-    Connect(Arc<Mutex<()>>),
 }
 
 impl<C> Http1Pool<C>
@@ -1269,16 +1261,12 @@ where
         mut request: ProxyRequest,
     ) -> Result<Http1ClientResponse, ProtocolError> {
         loop {
-            let choice = self.acquire(&key).await?;
-
-            let (client, outcome, reused) = match choice {
-                PoolChoice::Reserved(reservation) => {
-                    let client = reservation.client.clone();
-                    let outcome = client.send_reserved(request, reservation.permit).await;
-                    (client, outcome, reservation.reused)
-                }
-                PoolChoice::Connect(_) => unreachable!("acquire resolves connection choices"),
-            };
+            let ClientReservation {
+                client,
+                permit,
+                reused,
+            } = self.acquire(&key).await?;
+            let outcome = client.send_reserved(request, permit).await;
 
             match outcome {
                 Ok(response) => return Ok(response),
@@ -1302,28 +1290,27 @@ where
         }
     }
 
-    async fn acquire(&self, key: &PoolKey) -> Result<PoolChoice, ProtocolError> {
-        let choice = {
+    async fn acquire(&self, key: &PoolKey) -> Result<ClientReservation, ProtocolError> {
+        let lease = {
             let mut entries = self.entries.lock().unwrap();
-            choose_pool_client(entries.entry(key.clone()).or_default())
-        };
-        let PoolChoice::Connect(connect_lock) = choice else {
-            return Ok(choice);
+            let entry = entries.entry(key.clone()).or_default();
+            if let Some(reservation) = entry.reserve() {
+                return Ok(reservation);
+            }
+            entry.pending += 1;
+            ConnectLease {
+                entries: &self.entries,
+                key,
+                lock: Arc::clone(&entry.connect_lock),
+            }
         };
 
-        let lease = ConnectLease {
-            entries: &self.entries,
-            key,
-            lock: Some(connect_lock),
-        };
-        let _connect_guard = lease.lock.as_ref().unwrap().lock().await;
+        // A previous dial may have produced a reusable client while we waited.
+        let _connect_guard = lease.lock.lock().await;
         {
             let mut entries = self.entries.lock().unwrap();
-            // The lease keeps this authority's dial gate present until both
-            // holders and waiters have finished with it.
-            let choice = choose_pool_client(entries.get_mut(key).unwrap());
-            if !matches!(choice, PoolChoice::Connect(_)) {
-                return Ok(choice);
+            if let Some(reservation) = entries.get_mut(key).expect("leased pool entry").reserve() {
+                return Ok(reservation);
             }
         }
 
@@ -1354,7 +1341,7 @@ where
             // Check under the same lock as driver cleanup: an immediately
             // closed connection must not be published after it was retired.
             if !client.is_closed() {
-                let clients = &mut entries.get_mut(key).unwrap().clients;
+                let clients = &mut entries.get_mut(key).expect("leased pool entry").clients;
                 if clients.len() >= MAX_POOLED_CONNECTIONS_PER_KEY {
                     // A pool bounds connections retained for reuse, not concurrent
                     // downloads. Removing our handle leaves an active driver and
@@ -1366,11 +1353,11 @@ where
                 clients.push(client.clone());
             }
         }
-        Ok(PoolChoice::Reserved(ClientReservation {
+        Ok(ClientReservation {
             client,
             permit,
             reused: false,
-        }))
+        })
     }
 
     fn remove_if_current(&self, key: &PoolKey, failed: &Http1Client) {
@@ -1401,21 +1388,18 @@ where
     }
 }
 
-fn choose_pool_client(entry: &mut PoolEntry) -> PoolChoice {
-    entry.clients.retain(|client| !client.is_closed());
-    if let Some(reservation) = entry.clients.iter().find_map(|client| {
-        Arc::clone(&client.availability)
-            .try_acquire_owned()
-            .ok()
-            .map(|permit| ClientReservation {
+impl PoolEntry {
+    fn reserve(&mut self) -> Option<ClientReservation> {
+        self.clients.retain(|client| !client.is_closed());
+        self.clients.iter().find_map(|client| {
+            let permit = Arc::clone(&client.availability).try_acquire_owned().ok()?;
+            Some(ClientReservation {
                 client: client.clone(),
                 permit,
                 reused: true,
             })
-    }) {
-        return PoolChoice::Reserved(reservation);
+        })
     }
-    PoolChoice::Connect(Arc::clone(&entry.connect_lock))
 }
 
 #[cfg(test)]
@@ -1470,12 +1454,16 @@ mod pool_tests {
         }
     }
 
-    async fn close_response(peer: &mut DuplexStream) {
+    async fn read_request(peer: &mut DuplexStream) {
         let mut tail = [0; 4];
         while tail != *b"\r\n\r\n" {
             tail.rotate_left(1);
             tail[3] = peer.read_u8().await.unwrap();
         }
+    }
+
+    async fn close_response(peer: &mut DuplexStream) {
+        read_request(peer).await;
         peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
@@ -1487,6 +1475,33 @@ mod pool_tests {
         // The driver drops its I/O and retires the pool slot before this
         // single-threaded test next runs.
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn pool_reclaims_idle_eof_without_another_request() {
+        let (peers_tx, mut peers) = mpsc::unbounded_channel();
+        let pool = Http1Pool::new(
+            ScriptedOrigin {
+                peers: peers_tx,
+                connections: AtomicUsize::new(0),
+                hold_second: false,
+            },
+            ConnectionConfig::default(),
+        );
+        let key = pool_key(10000);
+        let (response, mut peer) = tokio::join!(pool.send(key.clone(), request()), async {
+            let mut peer = peers.recv().await.unwrap();
+            read_request(&mut peer).await;
+            peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            peer
+        });
+        assert_eq!(response.unwrap().head.status, http::StatusCode::NO_CONTENT);
+        assert!(pool.entries.try_lock().unwrap().contains_key(&key));
+        peer.shutdown().await.unwrap();
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        assert!(pool.entries.try_lock().unwrap().is_empty());
     }
 
     #[tokio::test]
