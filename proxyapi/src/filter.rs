@@ -140,6 +140,14 @@ impl FlowFilter {
         self.expression.matches(request, response, websocket)
     }
 
+    /// Return false only if the request rules out a match for every response.
+    ///
+    /// A true result means a match is possible or cannot yet be determined.
+    /// Response-dependent terms remain unknown, including under negation.
+    pub fn could_match_response(&self, request: &ProxiedRequest, websocket: bool) -> bool {
+        self.expression.request_result(request, websocket) != Some(false)
+    }
+
     pub fn matches_tcp(&self, stream: &CapturedTcpStream) -> bool {
         self.expression.matches_tcp(stream)
     }
@@ -165,6 +173,39 @@ impl FlowFilter {
 }
 
 impl Expression {
+    fn request_result(&self, request: &ProxiedRequest, websocket: bool) -> Option<bool> {
+        match self {
+            Self::MatchAll => Some(true),
+            Self::Term(term) => match term.field {
+                Field::Method
+                | Field::Host
+                | Field::Path
+                | Field::Url
+                | Field::UrlPrefix
+                | Field::Proto
+                | Field::RequestHeader => Some(term.matches(request, None, websocket)),
+                _ => None,
+            },
+            Self::Not(inner) => inner.request_result(request, websocket).map(|value| !value),
+            Self::And(left, right) => match (
+                left.request_result(request, websocket),
+                right.request_result(request, websocket),
+            ) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), value) | (value, Some(true)) => value,
+                _ => None,
+            },
+            Self::Or(left, right) => match (
+                left.request_result(request, websocket),
+                right.request_result(request, websocket),
+            ) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), value) | (value, Some(false)) => value,
+                _ => None,
+            },
+        }
+    }
+
     fn validate_http_metadata(&self) -> Result<(), FilterParseError> {
         match self {
             Self::And(left, right) | Self::Or(left, right) => {
@@ -852,7 +893,10 @@ mod tests {
                 "https://github.com/archivebox/ArchiveBox/releases/tag/v0.9.0",
                 false,
             ),
-            ("https://github.com/ArchiveBox/ArchiveBox/releases-notes/", false),
+            (
+                "https://github.com/ArchiveBox/ArchiveBox/releases-notes/",
+                false,
+            ),
             ("https://github.com/Other/ArchiveBox/releases/", false),
             (
                 "https://news.ycombinator.com/?next=https://github.com/ArchiveBox/ArchiveBox/releases/",
@@ -981,6 +1025,26 @@ mod tests {
             FlowFilter::parse_http_metadata("status:200 &"),
             FlowFilter::parse("status:200 &")
         );
+    }
+
+    #[test]
+    fn request_metadata_can_rule_out_a_match_without_assuming_response_fields() {
+        let (request, _) = exchange();
+        for (filter, possible) in [
+            ("method:GET & status:2xx", false),
+            ("!(method:POST | status:2xx)", false),
+            ("!(method:GET & status:2xx)", true),
+            ("!status:2xx", true),
+            ("method:GET | response-header:x-trace", true),
+            ("status:2xx & !header:x-trace", true),
+        ] {
+            let parsed = FlowFilter::parse_http_metadata(filter).unwrap();
+            assert_eq!(
+                parsed.could_match_response(&request, false),
+                possible,
+                "{filter}"
+            );
+        }
     }
 
     #[test]
