@@ -23,7 +23,7 @@ const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
 async fn test_reverse_proxy_starts_and_shuts_down() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let addr = isolated_loopback_addr();
 
     let ca_dir = tempfile::tempdir().unwrap();
@@ -65,7 +65,7 @@ async fn test_reverse_proxy_starts_and_shuts_down() {
 
 #[tokio::test]
 async fn reverse_proxy_forwards_http_and_emits_request_complete() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -142,7 +142,7 @@ async fn reverse_proxy_forwards_http_and_emits_request_complete() {
 
 #[tokio::test]
 async fn reverse_proxy_forwards_h2c_post_and_emits_http2_capture() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_echo_request_body_server().await;
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -229,7 +229,7 @@ async fn reverse_proxy_forwards_h2c_post_and_emits_http2_capture() {
 
 #[tokio::test]
 async fn reverse_proxy_returns_502_when_target_is_unreachable() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -291,7 +291,7 @@ async fn reverse_proxy_returns_502_when_target_is_unreachable() {
 
 #[tokio::test]
 async fn reverse_proxy_default_upstream_tls_rejects_private_ca() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, _ca_pem, _) =
         start_private_ca_https_upstream(false).await;
 
@@ -306,7 +306,7 @@ async fn reverse_proxy_default_upstream_tls_rejects_private_ca() {
 
 #[tokio::test]
 async fn reverse_proxy_default_with_ca_file_trusts_private_ca() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, ca_pem, _) =
         start_private_ca_https_upstream(false).await;
     let ca_file = tempfile::NamedTempFile::new().unwrap();
@@ -326,7 +326,7 @@ async fn reverse_proxy_default_with_ca_file_trusts_private_ca() {
 
 #[tokio::test]
 async fn reverse_proxy_ca_file_only_trusts_private_ca() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, ca_pem, _) =
         start_private_ca_https_upstream(false).await;
     let ca_file = tempfile::NamedTempFile::new().unwrap();
@@ -346,7 +346,7 @@ async fn reverse_proxy_ca_file_only_trusts_private_ca() {
 
 #[tokio::test]
 async fn reverse_proxy_insecure_upstream_tls_accepts_private_ca() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, _ca_pem, _) =
         start_private_ca_https_upstream(false).await;
 
@@ -366,7 +366,7 @@ async fn reverse_https_propagates_client_alpn_offers_upstream_in_order() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio_rustls::TlsConnector;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, _ca_pem, upstream_offers) =
         start_private_ca_https_upstream(false).await;
     let proxy_addr = isolated_loopback_addr();
@@ -446,7 +446,7 @@ async fn reverse_https_negotiates_h2_with_the_upstream() {
     use rustls::pki_types::{CertificateDer, ServerName};
     use tokio_rustls::TlsConnector;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, _ca_pem, upstream_offers) =
         start_private_ca_https_upstream(true).await;
     let proxy_addr = isolated_loopback_addr();
@@ -529,7 +529,7 @@ async fn reverse_https_proxies_rfc8441_to_an_h2_upstream() {
     use rustls::pki_types::{CertificateDer, ServerName};
     use tokio_rustls::TlsConnector;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown, _ca_pem, _upstream_offers) =
         start_private_ca_https_upstream(true).await;
     let proxy_addr = isolated_loopback_addr();
@@ -654,7 +654,7 @@ async fn reverse_https_proxies_rfc8441_to_an_h2_upstream() {
 
 #[tokio::test]
 async fn reverse_proxy_intercepts_oversized_request_before_streaming_original() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_echo_request_body_server().await;
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -739,7 +739,7 @@ async fn reverse_proxy_intercepts_oversized_request_before_streaming_original() 
 
 #[tokio::test]
 async fn reverse_proxy_intercept_drop_emits_request_complete() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -841,7 +841,7 @@ async fn reverse_proxy_intercept_drop_emits_request_complete() {
 async fn reverse_proxy_runs_scripts_for_oversized_request_and_response() {
     use std::io::Write;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_echo_request_body_server().await;
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -912,7 +912,7 @@ async fn reverse_proxy_runs_scripts_for_oversized_request_and_response() {
 async fn reverse_proxy_lua_short_circuit_emits_request_complete() {
     use std::io::Write;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();

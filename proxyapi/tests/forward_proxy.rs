@@ -24,7 +24,7 @@ const EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
 async fn forward_proxy_relays_204_with_zero_content_length_without_the_field() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_raw_response_server(
         b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nX-Origin: raw\r\n\r\n",
     )
@@ -97,7 +97,7 @@ async fn start_raw_response_server(
 
 #[tokio::test]
 async fn interrupted_streaming_upload_closes_the_origin_connection() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin.local_addr().unwrap();
     let addr = isolated_loopback_addr();
@@ -192,7 +192,7 @@ async fn native_interception_reads_policy_for_requests_and_replays() {
         Arc,
     };
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (origin, origin_shutdown) = start_upstream_server().await;
     let addr = isolated_loopback_addr();
     let directory = tempfile::tempdir().unwrap();
@@ -293,7 +293,7 @@ async fn native_interception_reads_policy_for_requests_and_replays() {
 async fn h2_reset_drops_pending_native_interception_io() {
     use proxyapi::{InterceptConfig, InterceptDecision};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let lookup = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let lookup_addr = lookup.local_addr().unwrap();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -390,7 +390,7 @@ async fn streamed_fixture(path: impl AsRef<std::path::Path>) -> proxyapi::ProxyB
 #[tokio::test]
 async fn intercepted_responses_preserve_headers_and_stream_files_without_recapture() {
     use proxyapi::{InterceptConfig, InterceptDecision};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin.local_addr().unwrap();
     let addr = isolated_loopback_addr();
@@ -558,7 +558,7 @@ async fn intercepted_responses_preserve_headers_and_stream_files_without_recaptu
 #[tokio::test]
 async fn h2_reset_of_intercepted_file_stream_emits_cancelled_completion() {
     use proxyapi::{InterceptConfig, InterceptDecision};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = isolated_loopback_addr();
     let directory = tempfile::tempdir().unwrap();
@@ -652,7 +652,7 @@ async fn h2_reset_of_intercepted_file_stream_emits_cancelled_completion() {
 
 #[tokio::test]
 async fn map_local_streams_get_and_reports_head_length_with_capped_capture() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let addr = isolated_loopback_addr();
     let directory = tempfile::tempdir().unwrap();
     let mapped = directory.path().join("mapped");
@@ -725,7 +725,7 @@ async fn map_local_streams_get_and_reports_head_length_with_capped_capture() {
 
 #[tokio::test]
 async fn disk_capture_emits_complete_file_and_saves_an_honest_session_preview() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let addr = isolated_loopback_addr();
     let directory = tempfile::tempdir().unwrap();
@@ -877,7 +877,7 @@ async fn disk_capture_emits_complete_file_and_saves_an_honest_session_preview() 
 #[tokio::test]
 async fn h2_reset_before_origin_headers_completes_intercepted_request() {
     use proxyapi::{InterceptConfig, InterceptDecision};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -959,7 +959,7 @@ async fn h2_reset_before_origin_headers_completes_intercepted_request() {
 #[tokio::test]
 async fn truncated_upload_is_rejected_before_interception_or_origin_connect() {
     use proxyapi::InterceptConfig;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -1014,7 +1014,7 @@ async fn truncated_upload_is_rejected_before_interception_or_origin_connect() {
 
 #[tokio::test]
 async fn test_forward_proxy_starts_and_shuts_down() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let addr = isolated_loopback_addr();
     let ca_dir = tempfile::tempdir().unwrap();
@@ -1054,7 +1054,7 @@ async fn test_forward_proxy_starts_and_shuts_down() {
 
 #[tokio::test]
 async fn forward_proxy_forwards_absolute_http_and_emits_request_complete() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1111,7 +1111,7 @@ async fn forward_proxy_forwards_absolute_http_and_emits_request_complete() {
 
 #[tokio::test]
 async fn forward_proxy_capture_preserves_interleaved_duplicate_header_order() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1159,7 +1159,7 @@ async fn forward_proxy_capture_preserves_interleaved_duplicate_header_order() {
 
 #[tokio::test]
 async fn forward_proxy_forwards_h2c_absolute_http_and_emits_http2_capture() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1223,7 +1223,7 @@ async fn forward_proxy_forwards_h2c_absolute_http_and_emits_http2_capture() {
 
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_reconstructs_uri_and_emits_request_complete() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1298,7 +1298,7 @@ async fn forward_proxy_connect_plain_http_reconstructs_uri_and_emits_request_com
 
 #[tokio::test]
 async fn forward_proxy_h2_connect_tunnels_h2c_requests() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1366,7 +1366,7 @@ async fn forward_proxy_h2_connect_tunnels_h2c_requests() {
 
 #[tokio::test]
 async fn forward_proxy_serves_certificate_page_for_direct_and_proxelar_requests() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
 
     let direct = send_raw_request(
@@ -1401,7 +1401,7 @@ async fn forward_proxy_serves_certificate_page_for_direct_and_proxelar_requests(
 
 #[tokio::test]
 async fn forward_proxy_returns_502_when_upstream_connection_fails() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     // Compare the OS's actual diagnostic: Windows and Unix describe the same
     // refused connection differently, and the proxy must preserve either one.
@@ -1450,7 +1450,7 @@ async fn forward_proxy_returns_502_when_upstream_connection_fails() {
 
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_requires_host_header() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
     let unused_upstream = isolated_loopback_addr();
 
@@ -1489,7 +1489,7 @@ async fn forward_proxy_connect_plain_http_requires_host_header() {
 
 #[tokio::test]
 async fn forward_proxy_connect_unknown_protocol_tunnels_raw_bytes() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (echo_addr, echo_shutdown) = start_raw_echo_server().await;
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1527,7 +1527,7 @@ async fn forward_proxy_connect_unknown_protocol_tunnels_raw_bytes() {
 
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_serves_cert_page_inside_tunnel() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     let (proxy_addr, shutdown_tx, handle, _event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1558,7 +1558,7 @@ async fn forward_proxy_connect_plain_http_serves_cert_page_inside_tunnel() {
 
 #[tokio::test]
 async fn forward_proxy_connect_plain_http_returns_502_when_upstream_fails() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1601,7 +1601,7 @@ async fn forward_proxy_connect_plain_http_returns_502_when_upstream_fails() {
 
 #[tokio::test]
 async fn forward_proxy_replays_captured_request_through_proxy_loop() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
     let (_proxy_addr, shutdown_tx, handle, mut event_rx, replay_tx, _ca_dir) =
         start_forward_proxy_with_replay().await;
@@ -1643,7 +1643,7 @@ async fn forward_proxy_replays_captured_request_through_proxy_loop() {
 
 #[tokio::test]
 async fn forward_proxy_replay_failure_emits_request_complete() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let unused_upstream = isolated_loopback_addr();
     let (_proxy_addr, shutdown_tx, handle, mut event_rx, replay_tx, _ca_dir) =
         start_forward_proxy_with_replay().await;
@@ -1675,7 +1675,7 @@ async fn forward_proxy_replay_failure_emits_request_complete() {
 
 #[tokio::test]
 async fn forward_proxy_websocket_upgrade_emits_connection_frames_and_close() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_websocket_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1747,7 +1747,7 @@ async fn forward_proxy_websocket_upgrade_emits_connection_frames_and_close() {
 
 #[tokio::test]
 async fn forward_proxy_h2_extended_connect_websocket_emits_matching_events() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_websocket_upstream_server().await;
     let (proxy_addr, shutdown_tx, handle, mut event_rx, _ca_dir) = start_forward_proxy().await;
 
@@ -1864,7 +1864,7 @@ fn bound_listener_config(
 
 #[tokio::test]
 async fn serve_captures_traffic_on_a_pre_bound_tcp_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1931,7 +1931,7 @@ async fn serve_captures_traffic_on_a_pre_bound_tcp_listener() {
 #[cfg(unix)]
 #[tokio::test]
 async fn serve_captures_traffic_on_a_unix_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let (upstream_addr, upstream_shutdown) = start_upstream_server().await;
 
     let socket_dir = tempfile::tempdir().unwrap();
@@ -1983,7 +1983,7 @@ async fn serve_captures_traffic_on_a_unix_listener() {
 
 #[tokio::test]
 async fn serve_rejects_modes_that_cannot_use_the_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
     let ca_dir = tempfile::tempdir().unwrap();
     let udp = ProxyMode::Udp {
         target: "127.0.0.1:9".parse().unwrap(),

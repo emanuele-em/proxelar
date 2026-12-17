@@ -991,7 +991,7 @@ mod tests {
 
     #[cfg(feature = "http3")]
     async fn spawn_wireguard_test_h3_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let ca_dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ssl::load_or_generate(ca_dir.path()).unwrap());
         let config =
@@ -1015,7 +1015,7 @@ mod tests {
         use crate::UpstreamTlsConfig;
         use proxelar_proto::{ProxyBody, RequestHead};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let (upstream_addr, upstream_task) = spawn_wireguard_test_h3_upstream().await;
         let proxy_ca_dir = tempfile::tempdir().unwrap();
         let proxy_ca = Arc::new(Ssl::load_or_generate(proxy_ca_dir.path()).unwrap());
@@ -1230,7 +1230,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_mode_starts_and_shuts_down_cleanly() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = probe.local_addr().unwrap();
         drop(probe);

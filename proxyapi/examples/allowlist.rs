@@ -99,7 +99,7 @@ impl HttpHandler for AllowlistHandler {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     // This handler never emits events; the channel exists only because
     // ProxyConfig requires a sender.

@@ -32,7 +32,7 @@ const EVENT_CHANNEL_CAPACITY: usize = 10_000;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 
     let args = Args::parse();
     let ca_dir = ca_dir::resolve_ca_dir(args.ca_dir.clone());

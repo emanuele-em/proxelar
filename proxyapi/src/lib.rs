@@ -25,6 +25,19 @@ pub mod rules;
 pub mod scripting;
 pub mod session;
 
+/// Install Proxelar's ring provider for rustls if no provider is installed yet.
+/// Calling this again leaves the process-wide provider unchanged.
+pub fn install_ring_provider() {
+    let _ = ring_provider().install_default();
+}
+
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    // rustls 0.23.48 deprecated ring for lacking post-quantum key exchange.
+    // Keep the existing backend for both explicit configs and process defaults.
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
 pub use proxelar_proto::{
     BodyFrame, ProtocolError, ProxyBody, ProxyRequest, ProxyResponse, RequestHead, ResponseHead,
 };

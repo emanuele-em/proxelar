@@ -2,7 +2,7 @@ use http::uri::Authority;
 use proxyapi::ca::{CertificateAuthority, Ssl};
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    proxyapi::install_ring_provider();
 }
 
 #[test]

@@ -544,7 +544,7 @@ mod tests {
     where
         S: HttpService + Clone + Send + 'static,
     {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let ca_dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ssl::load_or_generate(ca_dir.path()).unwrap());
         let config =

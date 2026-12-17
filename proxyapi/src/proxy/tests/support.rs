@@ -20,7 +20,7 @@ pub(super) struct Context {
 
 impl Context {
     pub fn new() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::install_ring_provider();
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ssl::load_or_generate(dir.path()).unwrap());
         let mut roots = rustls::RootCertStore::empty();
